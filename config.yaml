@@ -1,0 +1,304 @@
+# ============================================================
+# gbpjpy_bot - DEMO ONLY. All values are hypotheses to be tested.
+# There is deliberately NO "live" or "demo_only" switch here:
+# the DEMO guard is hard-coded in the broker layer.
+# All paths are relative to the project root (the folder of this file).
+# ============================================================
+
+instrument:
+  symbol: "GBPJPY"            # broker symbol name (some brokers add a suffix, e.g. "GBPJPY.a")
+  pip_size: 0.01              # 1 pip = 0.01 for JPY pairs
+  point_size: 0.001           # MT5 "point" for a 3-digit JPY pair (spread columns are in points)
+  psy_step_price: 0.25        # price distance between PSY levels (x.000/.250/.500/.750)
+
+broker:
+  type: "mt5"                 # "mt5" (Windows + terminal) | "csv" (replay, any OS)
+  # Time zone of the MT5 server clock (candle timestamps). VERIFY with `check-config`.
+  server_timezone: "Europe/Athens"
+  credentials_env:            # NAMES of env vars; values live in .env, never in this file
+    login: "MT5_LOGIN"
+    password: "MT5_PASSWORD"
+    server: "MT5_SERVER"      # e.g. Pepperstone-Demo
+    terminal_path: "MT5_TERMINAL_PATH"   # optional
+  connect_timeout_ms: 30000
+  order:
+    magic_number: 770031
+    deviation_points: 10      # max slippage
+    comment: "gbpjpy_bot"
+    type_filling: "IOC"       # IOC | FOK | RETURN (broker-dependent)
+  # CSV/replay mode ONLY. In MT5 mode the pip value ALWAYS comes from symbol_info
+  # (tick_value / tick_size * pip_size). 6.5 USD per pip per 1.00 lot = 0.065 USD per 0.01 lot.
+  pip_value_fallback_usd_per_lot: 6.5
+
+csv_data:                     # used when broker.type == "csv" and by the backtester
+  # Only M1 is needed; M5 / M15 / H1 are derived from it.
+  m1: "data/sample/GBPJPY_M1.csv"
+  # Time zone of the timestamps inside the CSV: "server" (= broker.server_timezone,
+  # what an MT5 export contains), "UTC", or any IANA name.
+  timezone: "server"
+  simulated_spread_pips: 1.5  # used when the CSV has no spread (0) values
+  initial_balance: 1000.0
+  # Symbol limits used for lot sizing in CSV/backtest mode (MT5 mode reads them from symbol_info)
+  volume_min: 0.01
+  volume_step: 0.01
+  volume_max: 100.0
+
+trading:
+  # Both directions are allowed; the direction always follows the H1 trend (no built-in bias).
+  # Remove an entry to forbid that side, e.g. ["long"] to trade longs only.
+  allowed_directions: ["long", "short"]
+
+timeframes:
+  context: ["H1", "M15"]
+  direction: "M5"
+  entry: "M1"
+  history_bars:               # bars loaded per timeframe at start-up
+    H1: 500
+    M15: 800
+    M5: 1500
+    M1: 3000
+
+trend:
+  pivot_bars_each_side: 3
+  agreement_mode: "agree_or_h1_close_decides"   # alternative: "strict_agree"
+  h1_close_decides_when_ambiguous: true         # last closed H1 close vs last confirmed swing
+  m15_must_not_contradict_h1: true
+  weakness:
+    enabled: true
+    timeframes: ["M5", "M15"]
+    lower_high_after_impulse: true              # mirrored (higher low) for downtrends
+    min_impulse_pips: 15                        # an "impulse" is a leg at least this large
+    weakness_blocks_entry: true                 # weakness counts as M15 contradicting
+
+psy_zones:
+  enabled: true
+  half_width_pips: 5
+  worked_off:
+    touch_required: true
+    confirm_timeframe: "M5"
+    confirm_close_on_trade_side: true           # M5 candle closes back on the trade side after the touch
+    reset_new_day: true                         # zone state resets at the start of the Israel trading day
+  max_distance_to_zone_pips: 0                  # extra tolerance when testing whether price touched a zone (0 = exact band)
+  levels_lookaround_pips: 150                   # zones considered for TP search above/below price
+
+poc:
+  enabled: true
+  source: "tick_volume"
+  value_area_pct: 70
+  price_bin_pips: 1                             # volume profile bin size
+  day_timezone: "server"                        # a "day" rolls at 00:00 here ("server" = 5pm New York for most brokers)
+  min_day_bars: 60                              # days with fewer M1 bars (e.g. Sunday stub) are ignored
+  daily:
+    enabled: true
+    use_previous_day: true                      # previous completed day (no lookahead)
+  secondary:
+    enabled: true
+    lookback_days: 10                           # last N completed trading days that have data
+  half_width_pips: 3
+
+m5_confirmation:
+  swing_pivot_bars: 3
+  impulse_lookback_bars: 24                     # M5 bars scanned for the latest impulse (24 x 5min = 2h)
+  min_impulse_pips: 15                          # smallest impulse leg that counts
+  require_close_beyond_last_swing: true
+  max_bars_after_pullback: 12                   # confirmation must occur within N M5 bars of pullback start
+  min_pullback_pips: 5                          # minimum retrace to count as "after the pullback"
+
+m1_trigger:
+  pattern: "engulfing"
+  body_min_pct_of_range: 50
+  body_min_pips: 2
+  entry_mode: "break_of_trigger_extreme"        # long: break of high; short: break of low (stop-style)
+  entry_offset_pips: 0.0
+  valid_candles: 5
+
+liquidity_sweep:                                # BONUS FLAG ONLY - never gates entry
+  enabled: true
+  timeframes: ["M1", "M5"]
+  local_extreme_lookback_bars: 20
+  pierce_min_pips: 1
+  pierce_max_pips: 8
+  close_back_within_candles: 3
+
+no_chase_rule:
+  enabled: true
+  impulse_timeframe: "M5"
+  min_distance_from_extreme_pips: 10
+  min_pullback_pct_of_impulse: 30
+
+stop_loss:
+  invalidation_swing_source: "M5_pullback_swing"
+  buffer_pips: 2
+  add_current_spread: true
+  max_distance_pips: 20                         # was 15; mentor examples use stops of 6-15 pips (sweep: 10/15/20)
+  skip_if_exceeded: true
+
+take_profit:
+  target_source: ["psy", "poc"]
+  zone_edge: "near"                             # near edge of the next opposing zone (conservative)
+  min_rr: 1.2                                   # was 1.5; mentor examples cluster at R:R 1.0-1.5 (sweep: 1.0/1.2/1.5/2.0)
+  skip_if_below_min_rr: true
+  no_target_found_action: "skip"
+  breakeven:
+    enabled: true
+    trigger_r: 1.0                              # move SL to breakeven at this many R (sweep: off / 0.8 / 1.0)
+    offset_pips: 0.0
+  partial_close:
+    enabled: false                              # not at first
+
+spread:
+  max_pips: 4.0
+
+session:
+  timezone: "Asia/Jerusalem"
+  # "windows"  : new entries only inside `windows` below (Israel time, Mon-Fri)
+  # "any_time" : no time-of-day filter; spread limit, news blackout, rollover block and
+  #              Friday cut-off below stay active.
+  # Risk limits (max trades per day, stops in a row, daily loss) are SHARED by all windows.
+  mode: "windows"
+  windows:
+    # DAYLIGHT-SAVING WARNING: the windows are fixed Israel clock times, but Israel and the US
+    # change their clocks on different dates.
+    #   Israel: DST starts the Friday before the last Sunday of March, ends the last Sunday of October.
+    #   US:     DST starts the 2nd Sunday of March,                   ends the 1st Sunday of November.
+    # Normally Israel is 7 h ahead of New York. In the 2-3 weeks of late March and the 1-2 weeks of
+    # late Oct / early Nov (US already on summer time, Israel not yet / no longer) the gap is only 6 h.
+    # Effect on the SECOND window (16:00-19:00 Israel):
+    #   normal weeks   : 09:00-12:00 New York -> contains the US cash open (09:30 NY = 16:30 Israel)
+    #   mismatch weeks : 10:00-13:00 New York -> the open (15:30 Israel) and the 08:30 NY data
+    #                    releases (14:30 Israel) now fall BEFORE the window, which therefore catches
+    #                    a later, usually calmer part of the US session.
+    # The FIRST window (10:00-13:00 Israel) is tied to London, whose clock change differs from
+    # Israel's by only about two days in March, so it is practically unaffected.
+    # The backtest "by hour" report shows the Israel-hour distribution; compare mismatch weeks
+    # separately if the second window looks inconsistent.
+    - { start: "10:00", end: "13:00" }
+    - { start: "16:00", end: "19:00" }
+  trading_days: [0, 1, 2, 3, 4]                 # Mon-Fri (Monday = 0), applies in both modes
+  rollover_block:                               # no new entries around the daily rollover (may cross midnight)
+    enabled: true
+    start: "23:30"
+    end: "01:00"
+  friday_block:                                 # no new entries late on Friday
+    enabled: true
+    weekday: 4
+    after: "22:00"
+  close_positions_at_end: false                 # nothing is closed automatically at session end
+
+news_blackout:
+  enabled: true
+  file: "data/news.csv"                         # columns: timestamp,currency,impact,title
+  file_timezone: "Asia/Jerusalem"
+  currencies: ["GBP", "JPY"]
+  impacts: ["high"]
+  minutes_before: 15
+  minutes_after: 15
+  missing_file_action: "block"                  # block entries if file missing/unreadable (fail safe)
+
+checklist:
+  required_passes: 10
+  log_all_checks: true
+
+risk:
+  risk_per_trade_pct: 0.5
+  rounding: "down_to_volume_step"
+  small_account:
+    balance_threshold_usd: 200
+    max_lot: 0.01
+  # If the computed lot is below the broker minimum:
+  #   "skip"                          -> never trade
+  #   "use_min_lot_if_risk_le_1pct"   -> trade the minimum lot ONLY if the real risk at that
+  #                                      lot is <= min_lot_max_risk_pct of balance; else skip + log
+  below_min_volume_action: "use_min_lot_if_risk_le_1pct"
+  min_lot_max_risk_pct: 1.0
+  max_trades_per_day: 3
+  max_consecutive_stops: 2
+  daily_loss_limit_pct: 1.0
+  max_open_positions: 1
+  day_boundary_timezone: "Asia/Jerusalem"       # "next day" = next calendar day in this time zone
+  count_breakeven_exit_as_stop: false
+  state_file: "journal/risk_state.json"
+
+journal:
+  directory: "journal"
+  trades_file: "trades.csv"
+  signals_file: "signals.csv"
+  csv_enabled: true
+  sqlite_enabled: true
+  sqlite_file: "journal.sqlite"  # same signals / trades plus an `events` table (connection loss, STOP, recovery ...)
+  include_bonus_sweep_flag: true
+
+logging:
+  level: "INFO"
+  directory: "logs"
+  file: "gbpjpy_bot.log"
+  rotate_max_mb: 10
+  backup_count: 5
+
+engine:
+  poll_interval_seconds: 1
+  warmup_bars_required: 300     # no entries while fewer closed M1 candles than this are available
+  incremental_fetch_bars: 20    # M1 candles re-read from the broker on every new candle
+  heartbeat_minutes: 5          # one "heartbeat" log line this often
+  stop_file: "STOP"             # KILL SWITCH: while this file exists in the project folder, no new entries
+  breakeven_tolerance_pips: 0.2 # a stop-out this close to (or above) the entry counts as breakeven, not a loss
+  reconnect:                    # connection loss: retry with exponential backoff, no new entries meanwhile
+    initial_delay_seconds: 2
+    max_delay_seconds: 60
+    backoff_factor: 2.0
+  server_time_tolerance_seconds: 120   # check-config: max accepted gap between MT5 server time (converted) and UTC
+  tick_stale_seconds: 300              # check-config: older last tick = market closed, time check is unreliable
+
+paper:                          # `paper` command (simulated broker on the CSV history)
+  directory: "journal/paper"    # its own journal, SQLite file and risk_state.json (never mixed with demo-live)
+
+examples:                                       # mentor examples for `compare-examples`
+  file: "willem_examples/examples.csv"
+  file_timezone: "Asia/Jerusalem"               # entry_time_israel is in this zone
+  tolerance_minutes: 2                          # look this many M1 candles either side of the stated entry time
+  entry_tolerance_pips: 3.0                     # |bot entry - mentor entry| considered "the same entry"
+
+backtest:
+  initial_balance: 1000.0
+  commission_usd_per_lot: 0.0                   # round-turn commission; set for raw-spread accounts
+  output_dir: "journal/backtest"
+  min_trades_for_confidence: 30                 # results with fewer trades are flagged "low sample"
+  top_rows: 15                                  # rows printed in the sweep ranking
+  sweep:
+    min_rr: [1.0, 1.2, 1.5, 2.0]
+    max_sl_pips: [10, 15, 20]
+    breakeven_trigger_r: [null, 0.8, 1.0]       # null = breakeven off
+
+# Step 6: `python -m gbpjpy_bot study` measures the UNCHANGED rules on a real MT5 M1 export.
+# Nothing here changes a strategy rule; these settings only describe the data and the measurement.
+study:
+  csv: "data/GBPJPY_M1.csv"             # MT5 "Export Bars": tab-separated, DATE TIME OPEN HIGH LOW CLOSE TICKVOL VOL SPREAD
+  output_dir: "journal/study"
+  server_time:
+    # How MT5 server timestamps are turned into UTC:
+    #   "israel_offset"   : Israel wall-clock time = server wall-clock time + server_to_israel_offset_hours,
+    #                       then Asia/Jerusalem rules (DST aware) give UTC.  Europe/Athens-style servers (GMT+2/+3)
+    #                       equal Israel time most of the year -> 0.0.  Wrong for the 1-2 days a year when Israel and
+    #                       the server change their clocks on different dates (the report lists them; candles that fall
+    #                       into the Israel clock's skipped hour are dropped and counted).
+    #   "server_timezone" : use broker.server_timezone (an IANA zone with its own DST rule).
+    mode: "israel_offset"
+    server_to_israel_offset_hours: 0.0   # VERIFY: the report prints first/last candle in server, Israel and UTC time
+    # FX week opens Sunday 17:00 New York. The first candle of every week must appear within this many
+    # minutes after that instant (then the UTC conversion is right); at least this share of weeks must match.
+    weekly_open_tolerance_minutes: 30
+    weekly_open_min_match_share: 0.95
+  data_checks:
+    max_gap_minutes_in_windows: 5       # a hole longer than this inside an entry window stops the study
+    weekend_gap_min_hours: 24           # Fri->Sun/Mon holes at least this long are the weekend, not a data gap
+  costs:
+    spread_safety_margin_pips: 0.3      # added to the SPREAD column of every candle (slippage / spread widening)
+    # commission: backtest.commission_usd_per_lot (round turn, per lot) - 0.0 = spread-only account
+  range_days:                           # a day is a "range day" when its High-Low range is narrow vs the ATR
+    atr_period: 14                      # ATR = mean true range of the previous N days (never includes the day itself)
+    max_range_to_atr: 1.0               # range day: day range < this x ATR  (1.0 = below the average ATR)
+    min_day_candles: 1200               # Israel-time days with fewer M1 candles are incomplete and not classified
+  split:
+    first_fraction: 0.7                 # first 70% of the time span = in-sample, last 30% = untouched hold-out
+  statistics:
+    confidence_z: 1.96                  # width of the interval around the average R (about 95%)

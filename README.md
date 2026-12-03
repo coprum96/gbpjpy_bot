@@ -19,6 +19,8 @@ Rule-based setup scanner (H1/M15 context, M5 direction, M1 engulfing entry, PSY 
 | Journal (`signals.csv` with all 10 checks + bonus flag + action, `trades.csv`) | done |
 | `BrokerBase`, `PaperBroker` (CSV replay), `MT5Broker`, live engine, journal CSV + SQLite, `check-config` | done (step 5) |
 
+| `study`: strict MT5-export loader, per-window / per-hour / range-day / cost / daily-stop / 70-30 split measurement | done (step 6) - needs your real export |
+
 `MT5Broker` has been tested only against a fake `MetaTrader5` module (guard, time conversion, parsing, order
 requests). It has **not** been run against a real terminal yet - the first `demo-live` session is the real test,
 so watch it (see "First demo-live session").
@@ -46,6 +48,7 @@ python -m gbpjpy_bot make-sample [--short] [--outcome win|loss|be]   # synthetic
 python -m gbpjpy_bot replay-at "2024-01-16 11:19" [--tz UTC] [--direction long|short]
 python -m gbpjpy_bot compare-examples [--details]
 python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start ..] [--end ..]
+python -m gbpjpy_bot study [--csv file] [--check-data-only] [--accept-data-warnings] [--no-write]
 python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
 python -m gbpjpy_bot check-config [--offline]
 python -m gbpjpy_bot demo-live                  # Windows + MT5 demo account only
@@ -63,6 +66,48 @@ python -m gbpjpy_bot demo-live                  # Windows + MT5 demo account onl
 
 Try it without market data: `make-sample --outcome win`, then `backtest` and
 `replay-at "2024-01-16 09:19" --tz UTC`.
+
+## Step 6: measuring the unchanged rules per trading window (`study`)
+
+```bash
+# 1. MT5: View > Symbols > Bars, GBPJPY, M1, "Export Bars" (tab-separated, columns DATE TIME OPEN HIGH LOW CLOSE
+#    TICKVOL VOL SPREAD) -> save as data/GBPJPY_M1.csv  (git-ignored; `study.csv` in config.yaml)
+python -m gbpjpy_bot study --check-data-only     # load + data report only (seconds)
+python -m gbpjpy_bot study                       # the full measurement (minutes on a long file)
+```
+
+Nothing in the rules is changed or tuned. `study` never falls back to the synthetic sample data.
+
+**Loader and time zone.** `study.server_time` in `config.yaml`: Israel time = server time + `server_to_israel_offset_hours`
+(default `0.0`, i.e. a GMT+2/+3 server), then Asia/Jerusalem DST rules give UTC. The report prints the offset, the first
+and last candle in server / Israel / UTC time, a winter and a summer example, a cross-check against
+`broker.server_timezone`, and a weekly-open check (the first candle of every week must follow Sunday 17:00 New York).
+`mode: "server_timezone"` converts with `broker.server_timezone` instead. A fixed offset is wrong on the 1-2 days a year when
+Israel and the server change clocks on different dates (Israel: Friday before the last Sunday of March); the report names
+those days and the candles in Israel's skipped hour are dropped and counted.
+
+**Stops** (nothing is repaired silently): wrong separator/columns, unparsable values, duplicate timestamps, rows out of
+order, inconsistent OHLC, negative spread, collisions after the conversion. **Warnings that stop unless you pass
+`--accept-data-warnings`**: a hole longer than `study.data_checks.max_gap_minutes_in_windows` (5) inside an entry window,
+and a failed weekly-open check.
+
+**What is measured** (one master table, then a short summary; all in R, net of costs unless marked gross):
+
+| Section | Meaning |
+|---|---|
+| Window | 10:00-13:00 and 16:00-19:00 as separate runs (only that window enabled, own daily risk counters) plus both together (as the bot trades) |
+| Hour | 10, 11, 12 / 16, 17, 18 (hour of the decision time, Israel) |
+| Range days | days with high-low below `max_range_to_atr` x ATR(14) of the previous days (hindsight label), and the other days |
+| Daily stop | the same run with the 2-stops / -1% rule switched off; rule effect = total R with minus without |
+| Time split | first 70% and last 30% of the time span (split at an Israel midnight), separate runs, nothing tuned on either |
+
+Columns: trades, win % (take-profit exits), average R, total R, max drawdown in R, longest losing streak (net R < 0),
+average R **gross** (spread 0, no commission) next to the net values. `*` = fewer than 30 trades. Net costs = the SPREAD
+column of every candle + `study.costs.spread_safety_margin_pips` + `backtest.commission_usd_per_lot` (set it for a
+raw-spread account; 0 = spread-only account). Also written to `journal/study/` (`study_table.csv`, trade lists, reports).
+
+**Limits.** No historical news calendar is loaded by default (`data/news.csv` is empty) - the news blackout is then *not*
+applied and the header says so. The simulator is the conservative M1 model described below (bid candles, stop wins ties).
 
 ## Running the engine
 
