@@ -1,0 +1,208 @@
+# gbpjpy_bot - DEMO-only rule-based GBPJPY assistant
+
+Rule-based setup scanner (H1/M15 context, M5 direction, M1 engulfing entry, PSY zones, POC) with a
+10-point checklist, a hard-rule risk manager, a replay tool, a backtester and a live engine
+(paper broker on any OS, MetaTrader 5 demo on Windows).
+
+> **Demo only - hard-coded.** The MT5 broker checks `account_info().trade_mode` on connect **and before
+> every order or stop modification**; on anything but DEMO it raises `NotDemoAccountError` and never reaches
+> `order_send` (there is no config switch for this; see `tests/test_mt5_broker.py`). Only `demo-live` talks to MT5.
+> Nothing here is financial advice or a promise of profit.
+
+## Status
+
+| Part | State |
+|---|---|
+| Config (`config.yaml`), data loading, indicators, strategy rules, 10-point checklist | done |
+| `replay-at`, `compare-examples`, `make-sample` | done |
+| Risk manager (sizing + daily limits), simulator, backtest, parameter sweep, per-window / per-hour reports | done |
+| Journal (`signals.csv` with all 10 checks + bonus flag + action, `trades.csv`) | done |
+| `BrokerBase`, `PaperBroker` (CSV replay), `MT5Broker`, live engine, journal CSV + SQLite, `check-config` | done (step 5) |
+
+`MT5Broker` has been tested only against a fake `MetaTrader5` module (guard, time conversion, parsing, order
+requests). It has **not** been run against a real terminal yet - the first `demo-live` session is the real test,
+so watch it (see "First demo-live session").
+
+## Setup (Mac or Windows; Python >= 3.10)
+
+```bash
+cd gbpjpy_bot
+python3.10 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt      # MetaTrader5 is only installed on Windows
+python -m pytest -q                  # whole suite
+```
+
+Credentials are never stored in the project: `.env` (git-ignored; copy `.env.example`) holds
+`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`, `MT5_TERMINAL_PATH`. Do not paste them anywhere else.
+
+## Commands
+
+All commands accept `--config path/to/config.yaml` (default: `config.yaml` found upwards from the
+working directory). Times without an offset are read as **Asia/Jerusalem** unless `--tz` is given.
+
+```bash
+python -m gbpjpy_bot make-sample [--short] [--outcome win|loss|be]   # synthetic demo data
+python -m gbpjpy_bot replay-at "2024-01-16 11:19" [--tz UTC] [--direction long|short]
+python -m gbpjpy_bot compare-examples [--details]
+python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start ..] [--end ..]
+python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
+python -m gbpjpy_bot check-config [--offline]
+python -m gbpjpy_bot demo-live                  # Windows + MT5 demo account only
+```
+
+* `replay-at <candle open time>` prints the 10 checks, then `BOT DECISION: WOULD ENTER ...` or
+  `WOULD NOT ENTER - failed ...` with the failed checks and their reasons.
+* `compare-examples` runs every row of `willem_examples/examples.csv` (see that folder's README) and prints
+  id, bot enters yes/no, failed checks, entry difference in pips, then `SUMMARY: matched X of N`.
+* `backtest` prints `windows` vs `any_time` side by side, results per entry window, by hour of day
+  (Israel time), and with `--sweep` the `min_rr` x `max_sl_pips` x breakeven comparison
+  (expectancy, win rate, max drawdown). Result CSVs and per-mode journals
+  (`journal_<mode>/signals.csv` = every signal with its 10 checks, reasons, sweep bonus and what happened;
+  `trades.csv`) go to `journal/backtest/`; a new run replaces the old files.
+
+Try it without market data: `make-sample --outcome win`, then `backtest` and
+`replay-at "2024-01-16 09:19" --tz UTC`.
+
+## Running the engine
+
+### `check-config` (run this first, on the Windows machine)
+
+```bash
+python -m gbpjpy_bot check-config
+```
+
+Validates `config.yaml`, then connects to MT5 (needs `.env`), and prints: UTC and Asia/Jerusalem of the computer,
+the MT5 server time as reported, the same converted to UTC and Israel time, the implied server offset, a verdict on
+`broker.server_timezone` and the account type (`DEMO` expected). On the Mac (no MT5) it prints the computer's clocks
+and what the configured server clock should be. If the market is closed the last tick is old and the check says
+"cannot verify" - repeat while the market is open.
+
+### Paper mode (any OS, no MT5)
+
+```bash
+python -m gbpjpy_bot make-sample --outcome win        # or your exported M1 CSV in csv_data.m1
+python -m gbpjpy_bot paper                            # replays csv_data.m1 through the live engine
+python -m gbpjpy_bot paper --start "2024-01-16 11:00" # everything before is only history
+```
+
+The same engine code as live, on a simulated broker: 4 ticks per M1 candle along the candle's OHLC path, ask = bid +
+spread, SL/TP exits, broker-style rejection of invalid stops, breakeven, journal, risk limits. It does not
+replace `backtest` (the conservative, fast simulator); it exercises the live machinery. Output goes to
+`journal/paper/` (`signals.csv`, `trades.csv`, `journal.sqlite`, `risk_state.json`); a new run starts fresh unless `--keep`.
+
+### demo-live (Windows, MT5 demo account)
+
+1. Install the MT5 terminal, log in once to the **demo** account, enable *Tools > Options > Expert Advisors > Allow
+   algorithmic trading*. Install Python >= 3.10 and the requirements (`MetaTrader5` installs on Windows only).
+2. Copy `.env.example` to `.env` and fill `MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` (and `MT5_TERMINAL_PATH` if the
+   terminal is not found). `.env` is git-ignored; credentials are never logged or printed.
+3. `python -m gbpjpy_bot check-config` - fix `broker.server_timezone` if it reports a mismatch.
+4. `python -m gbpjpy_bot demo-live` (Ctrl+C stops it; open positions stay at the broker with SL/TP).
+
+**Disable Windows sleep and hibernate while the bot runs** (Settings > System > Power: "Screen and sleep" = Never
+for plugged-in PCs; `powercfg /change standby-timeout-ac 0` and `powercfg /hibernate off`). A sleeping PC stops
+the bot while positions stay open. Also stop Windows Update restarts during sessions and keep the MT5 terminal running.
+
+What the engine does, per step (every `engine.poll_interval_seconds`):
+
+* **One order at a time.** On a 10/10 checklist with an unbroken engulfing trigger it *arms* the setup and sends a
+  market order the moment the bid breaks the trigger level (stop-style entry, no pending orders at the broker, hence
+  no orphan orders). The SL/TP are attached to the order; the lot comes from the risk manager. The armed setup
+  expires with the trigger (`m1_trigger.valid_candles`).
+* **Breakeven** is managed by the engine (`take_profit.breakeven`).
+* **Crash / restart recovery.** On start the open positions with the bot's magic number are read from the broker and
+  managed again; `risk_state.json` restores the daily counters (trades, stops in a row, daily loss) and the list of
+  managed positions. A position that closed while the bot was down is booked from the deal history. Before an
+  order is sent a *pending* record is written to the state file; after a crash or a lost connection the position
+  list decides whether that order exists (adopted) or not (discarded) - an order is never sent twice. A position
+  with our magic number that the state file does not know is adopted and managed (a warning says plan data is missing).
+* **Connection loss.** Clear log line (`CONNECTION LOST ... no new entries ... retrying in 2s`), retries with
+  exponential backoff (`engine.reconnect`: 2 s, factor 2, max 60 s), armed setups are cancelled, no new entries
+  until the connection is back and positions are re-synced (`CONNECTION RESTORED ...`).
+* **Heartbeat** every 5 minutes (`engine.heartbeat_minutes`): `HEARTBEAT time=... UTC / ... Asia/Jerusalem |
+  connection=OK | balance=... | open_positions=... | trades_today=... | kill_switch=off | armed=no`.
+* **Kill switch.** Create a file named `STOP` in the project folder (`engine.stop_file`) - no new entries are
+  made; open positions are still managed (breakeven, booking). Delete the file to allow entries again.
+* **Journal.** Every evaluated signal (all 10 checks, reasons, action taken), every trade and operational events
+  go to `journal/` as CSV (`journal.csv_enabled`) and SQLite (`journal/journal.sqlite`, tables `signals`, `trades`,
+  `events`); the log file is `logs/` (rotating).
+
+### First demo-live session (suggested)
+
+Run it during a window with the market open, with `STOP` ready to create. Check that the heartbeat shows the right
+balance, that `check-config` said OK, and let the first trade play out while you compare MT5's history (deal prices,
+SL/TP) with `journal/trades.csv`. Remember `MT5Broker` has not met a real terminal before this.
+
+## Rule settings that changed after the mentor examples
+
+| Setting | Value | Sweep |
+|---|---|---|
+| `take_profit.min_rr` | 1.2 (was 1.5) | 1.0, 1.2, 1.5, 2.0 |
+| `stop_loss.max_distance_pips` | 20 (was 15) | 10, 15, 20 |
+| `take_profit.breakeven.trigger_r` | 1.0 | off, 0.8, 1.0 |
+| `session.mode` | `windows`: 10:00-13:00 and 16:00-19:00 Israel, Mon-Fri | `windows` vs `any_time` |
+| `trading.allowed_directions` | long and short (the H1 trend decides) | |
+
+`any_time` removes only the time-of-day filter. Spread limit, news blackout, rollover block (23:30-01:00)
+and the Friday cut-off (after 22:00) stay active in both modes. The risk limits (3 trades/day, day ends after
+2 stops in a row or -1%) are one shared counter across all windows. `config.yaml` explains how the US/Israel
+daylight-saving mismatch moves the second window relative to the US session.
+
+## Backtest model and its limits
+
+* Candles are bid prices; ask = bid + the candle's spread (`spread` column, else `csv_data.simulated_spread_pips`).
+  Longs pay the ask and exit on the bid; shorts receive the bid and exit on the ask.
+* Decision every minute while an engulfing candle is a valid trigger; the first 10/10 instant with the entry
+  level still unbroken places the stop order (valid `m1_trigger.valid_candles` candles).
+  Setups where price broke the level before the M5 confirmation are *missed entries* (`replay-at` shows
+  them as "would enter" with a note).
+* If SL and TP are both reachable inside one candle the stop wins. Breakeven moves apply from the next candle.
+  Trades still open when the data ends are excluded. One position at a time.
+* Lot size comes from the risk manager with the pip value `broker.pip_value_fallback_usd_per_lot` (CSV mode only;
+  live mode will use `symbol_info`). Long stops are sized including the entry spread.
+* Cost: about 3 ms per decision instant; a year of M1 data takes a few minutes, the sweep re-uses the same scan.
+* Treat results with fewer than `backtest.min_trades_for_confidence` trades as noise, and do not trust the best
+  sweep row on the data it was selected on.
+
+## Exporting M1 history from MetaTrader 5 (`export-sample` note)
+
+1. In MT5: **Tools -> History Center** (F2) -> *Forex -> GBPJPY -> 1 Minute (M1)* -> select the range ->
+   **Export**. (Alternative: *View -> Symbols -> Bars*, choose GBPJPY, M1, request the date range, **Export Bars**.)
+   Make sure enough history has been downloaded first (scroll the M1 chart far back, or use *Download*).
+2. Save the file to `data/` (any name) and set `csv_data.m1` in `config.yaml` to its relative path.
+3. The loader accepts two layouts:
+
+```text
+# canonical (what `make-sample` writes), comma separated, header required
+time,open,high,low,close,tick_volume,spread
+2024-03-04 09:00:00,189.512,189.534,189.498,189.520,87,18
+
+# MT5 export (tab or comma separated)
+<DATE>	<TIME>	<OPEN>	<HIGH>	<LOW>	<CLOSE>	<TICKVOL>	<VOL>	<SPREAD>
+2024.03.04	09:00:00	189.512	189.534	189.498	189.520	87	0	18
+```
+
+* `time` is the candle **open** time; `spread` is in MT5 points (GBPJPY: 10 points = 1 pip, `0` = unknown).
+* MT5 timestamps are **server time**. `csv_data.timezone: "server"` converts them using
+  `broker.server_timezone` (currently `Europe/Athens` - an assumption). Verify it before trusting any time-based
+  result: a wrong value shifts the sessions by hours. `check-config` prints the MT5 server time next to UTC and
+  Asia/Jerusalem on the Windows machine and says whether `broker.server_timezone` fits (exit code 2 if not).
+* Build and test on the Mac with CSV files; run live on the separate Windows machine - only the broker layer
+  differs, and `MetaTrader5` is imported lazily and only on Windows.
+
+## Layout
+
+```text
+config.yaml            every rule parameter
+src/gbpjpy_bot/        config, data, indicators, strategy (10 checks), risk, backtest, replay, cli
+  broker/              BrokerBase, PaperBroker (csv_broker.py), MT5Broker (Windows only, lazy import)
+  live/                engine.py (live loop, recovery, kill switch, heartbeat), paper.py
+  journal/             CSV + SQLite journal
+tests/                 pytest suite (synthetic candle fixtures)
+willem_examples/       mentor examples (examples.csv template + README)
+data/                  news.csv (you maintain it), sample/ (synthetic data)
+journal/  logs/        outputs (git-ignored)
+STOP                   kill-switch file you create (git-ignored)
+```
+# gbpjpy_bot
