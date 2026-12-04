@@ -143,6 +143,7 @@ def run_study(
     *,
     notes: Sequence[str] = (),
     progress: Optional[Callable[[int, int], None]] = None,
+    candidates: Optional[CandidateSet] = None,
 ) -> StudyResult:
     """Run every measurement and build the table and the summary.
 
@@ -152,6 +153,8 @@ def run_study(
         news: news calendar (an empty one means the news blackout is *not* applied).
         notes: extra lines for the top of the header (e.g. data warnings the user chose to accept).
         progress: callback of the candidate scan.
+        candidates: an already scanned candidate set (``compare-presets`` shares one scan between presets whose
+            checks 1-6 and 10 are identical); default: scan ``m1`` here.
     """
     israel = get_zoneinfo(cfg.session.timezone)
     z = cfg.study.statistics.confidence_z
@@ -160,7 +163,8 @@ def run_study(
     commission = cfg.backtest.commission_usd_per_lot
     margin = cfg.study.costs.spread_safety_margin_pips
 
-    candidates = collect_candidates(cfg, m1, news, progress=progress)
+    if candidates is None:
+        candidates = collect_candidates(cfg, m1, news, progress=progress)
     base = MarketArrays.from_frame(m1, cfg)
     arrays = {
         "gross": dataclasses.replace(base, spread=np.zeros_like(base.spread)),

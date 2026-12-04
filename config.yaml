@@ -302,3 +302,72 @@ study:
     first_fraction: 0.7                 # first 70% of the time span = in-sample, last 30% = untouched hold-out
   statistics:
     confidence_z: 1.96                  # width of the interval around the average R (about 95%)
+  funnel:                               # `funnel` command (rejection report; measures only, changes no rule)
+    top_reasons: 3                      # most frequent rejection reasons printed under every funnel step
+    examples: 5                         # rejected candidates listed with timestamps for a chart comparison
+    reason_max_chars: 110               # long reason texts are cut to this many characters in the report
+    # Plausibility ranges used ONLY to print "plausible / LOOK" next to the unit checks of the bug review
+    plausible_median_spread_pips: [0.3, 5.0]       # median SPREAD column converted to pips
+    plausible_median_m1_range_pips: [1.0, 30.0]    # median M1 high-low range in pips
+
+# ----------------------------------------------------------------------------------------------------------------
+# PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`
+# (any command); `python -m gbpjpy_bot presets` prints exactly what each one changes against `strict`.
+#
+# * `strict` is the settings above, untouched (it must have no overrides).
+# * Only strategy filters and risk numbers can be overridden (see presets.PRESET_ALLOWED_SECTIONS).  Nothing here can
+#   touch the broker layer: the DEMO guard is hard-coded in broker/mt5_broker.py and no preset can switch it off.
+# * medium / loose / demo_lab VALUES ARE PROVISIONAL.  They were fixed in advance from the rule structure, NOT from the
+#   funnel of the real data (that run was not available when they were written).  Revise them only after reading
+#   `funnel --period first` (first 70% of the data) - never from the last 30%.
+# * Knobs that do NOT simply let more setups through were left out on purpose: m5_confirmation.impulse_lookback_bars and
+#   psy_zones.max_distance_to_zone_pips change WHICH impulse / zone the setup is built on (a different stop, target and
+#   "worked off" state), so a bigger value can lose setups.  Tested: on the pending-long test scenario a 5-pip zone tolerance
+#   removes the setup that strict finds.
+# * Risk numbers of strict / medium / loose are identical (0.5%, 3 trades/day, 2 stops in a row or -1% ends the day).
+presets:
+  strict:
+    description: "The current settings, unchanged."
+    overrides: {}
+  medium:
+    description: "Slightly softer filters (SL, R:R, spread, pullback / confirmation window, no-chase, weakness). Risk as strict."
+    overrides:
+      "stop_loss.max_distance_pips": 25
+      "take_profit.min_rr": 1.0
+      "spread.max_pips": 5.0
+      "m5_confirmation.min_pullback_pips": 4
+      "m5_confirmation.max_bars_after_pullback": 18
+      "no_chase_rule.min_pullback_pct_of_impulse": 25
+      "trend.weakness.min_impulse_pips": 20
+  loose:
+    description: "Clearly softer filters. Risk as strict."
+    overrides:
+      "stop_loss.max_distance_pips": 30
+      "take_profit.min_rr": 0.8
+      "spread.max_pips": 6.0
+      "m5_confirmation.min_pullback_pips": 3
+      "m5_confirmation.max_bars_after_pullback": 24
+      "m5_confirmation.min_impulse_pips": 12
+      "no_chase_rule.min_pullback_pct_of_impulse": 15
+      "no_chase_rule.min_distance_from_extreme_pips": 6
+      "m1_trigger.body_min_pct_of_range": 40
+      "m1_trigger.body_min_pips": 1.5
+      "trend.weakness.weakness_blocks_entry": false
+  demo_lab:
+    description: "DEMO experimentation only: filters as loose, softer risk (1% per trade, -5% daily stop, 2-stops rule off, 5 trades/day)."
+    overrides:
+      "stop_loss.max_distance_pips": 30
+      "take_profit.min_rr": 0.8
+      "spread.max_pips": 6.0
+      "m5_confirmation.min_pullback_pips": 3
+      "m5_confirmation.max_bars_after_pullback": 24
+      "m5_confirmation.min_impulse_pips": 12
+      "no_chase_rule.min_pullback_pct_of_impulse": 15
+      "no_chase_rule.min_distance_from_extreme_pips": 6
+      "m1_trigger.body_min_pct_of_range": 40
+      "m1_trigger.body_min_pips": 1.5
+      "trend.weakness.weakness_blocks_entry": false
+      "risk.risk_per_trade_pct": 1.0
+      "risk.daily_loss_limit_pct": 5.0
+      "risk.max_consecutive_stops": 1000      # "2 stops in a row" rule off (a day has at most 5 trades anyway)
+      "risk.max_trades_per_day": 5

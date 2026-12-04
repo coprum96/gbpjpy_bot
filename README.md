@@ -18,7 +18,7 @@ Rule-based setup scanner (H1/M15 context, M5 direction, M1 engulfing entry, PSY 
 | Risk manager (sizing + daily limits), simulator, backtest, parameter sweep, per-window / per-hour reports | done |
 | Journal (`signals.csv` with all 10 checks + bonus flag + action, `trades.csv`) | done |
 | `BrokerBase`, `PaperBroker` (CSV replay), `MT5Broker`, live engine, journal CSV + SQLite, `check-config` | done (step 5) |
-
+| `funnel`: per-check rejection funnel, bug review, example rejections (no rule changed) | done - needs your real export |
 | `study`: strict MT5-export loader, per-window / per-hour / range-day / cost / daily-stop / 70-30 split measurement | done (step 6) - needs your real export |
 
 `MT5Broker` has been tested only against a fake `MetaTrader5` module (guard, time conversion, parsing, order
@@ -49,6 +49,9 @@ python -m gbpjpy_bot replay-at "2024-01-16 11:19" [--tz UTC] [--direction long|s
 python -m gbpjpy_bot compare-examples [--details]
 python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start ..] [--end ..]
 python -m gbpjpy_bot study [--csv file] [--check-data-only] [--accept-data-warnings] [--no-write]
+python -m gbpjpy_bot funnel [--csv file] [--period full|first|last] [--accept-data-warnings] [--no-write]
+python -m gbpjpy_bot presets
+python -m gbpjpy_bot compare-presets [--only ...] [--jobs N]
 python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
 python -m gbpjpy_bot check-config [--offline]
 python -m gbpjpy_bot demo-live                  # Windows + MT5 demo account only
@@ -108,6 +111,52 @@ raw-spread account; 0 = spread-only account). Also written to `journal/study/` (
 
 **Limits.** No historical news calendar is loaded by default (`data/news.csv` is empty) - the news blackout is then *not*
 applied and the header says so. The simulator is the conservative M1 model described below (bid candles, stop wins ties).
+
+### Why so few trades? `funnel`
+
+```bash
+python -m gbpjpy_bot funnel [--csv file] [--accept-data-warnings] [--no-write]
+```
+
+Measures only (no rule is changed). Same data check and candidate scan as `study`, but every decision instant is analysed,
+so the effect of each rule can be counted. It prints, overall and for each window (by decision time, Israel):
+
+* **Stage 1** - decision instants -> candidates: history, checks 1-6, "the trigger is this candle", "its entry level is not
+  yet broken", spread (check 9), Sat/Sun / Friday / rollover blocks (check 9) and check 10.
+* **Stage 2** - candidates -> trades: one position at a time, checks 7 (max SL), 8 (min R:R), 9 (spread, entry window),
+  risk manager (sizing, daily limits), unfilled orders. Same costs and risk counters as `study` (a window on its own, and both
+  windows together).
+
+For every step: entered, rejected, left, "fails alone" (judged on its own), "only this" (the single failing step) and the
+`study.funnel.top_reasons` most frequent reasons (numbers in the texts are replaced by `#` to group them). Then the
+explicit breakdown of the candidates by SL / R:R / spread / one-position / risk, a **bug review** (units, window handling,
+stop-distance arithmetic - `LOOK` marks a value outside the expected one, not a verdict) and `study.funnel.examples`
+rejected candidates with the decision time in Israel / UTC / MT5-server time, the plan levels and the exact reasons.
+Written to `journal/study/` as `funnel_report.txt`, `funnel_steps.csv` and `funnel_candidates.csv` (one row per candidate).
+With the observer the pre-filters no longer skip the analysis, so the scan takes somewhat longer than in `study`; the
+candidates and trades are identical (tested).
+
+## Presets (`strict` / `medium` / `loose` / `demo_lab`)
+
+```bash
+python -m gbpjpy_bot presets                       # exactly what each preset changes against strict
+python -m gbpjpy_bot funnel --period first         # funnel on the first 70% only (decide what to relax WITHOUT touching the hold-out)
+python -m gbpjpy_bot compare-presets [--only strict loose] [--jobs 3]   # study for all presets, one side-by-side table
+python -m gbpjpy_bot --preset demo_lab paper       # any command can run under a preset
+```
+
+Presets live in `config.yaml` (`presets:`) as `section.key: value` overrides. `strict` is the settings as they are (no
+overrides). Only strategy filters and risk numbers can be overridden (`presets.PRESET_ALLOWED_SECTIONS`); a preset cannot
+touch the broker, the session windows or `checklist.required_passes`, and config validation fails if one tries.
+**The DEMO guard is not configuration**: the broker layer refuses every order on a non-demo account under every preset
+(tested for all four presets, connect time and before each order).
+
+The medium / loose / demo_lab values are **provisional**: they were fixed from the rule structure before any result on
+your data was seen. Revise them only from `funnel --period first`. `compare-presets` runs the study per preset with the
+same data and the same 70/30 split (presets with identical checks 1-6 and 10 share one candidate scan), prints trades per
+window and per week, win rate, net average R, total R, max drawdown, losing streak, the first-70% and last-30% results and
+the worst day / week in R and in % of the starting balance, and says plainly when a preset is better on the first 70% but
+worse on the last 30%. Output: `journal/study/presets/`.
 
 ## Running the engine
 

@@ -7,6 +7,10 @@ Commands (this step)::
     python -m gbpjpy_bot compare-examples                  # bot vs the mentor's examples (examples.csv)
     python -m gbpjpy_bot backtest [--sweep]                # windows vs any_time, per window/hour, parameter sweep
     python -m gbpjpy_bot study                             # step 6: unchanged rules on a real MT5 M1 export, per window
+    python -m gbpjpy_bot presets                           # exactly what medium / loose / demo_lab change vs strict
+    python -m gbpjpy_bot compare-presets                   # study for all presets side by side (same 70/30 split)
+    python -m gbpjpy_bot --preset demo_lab paper           # any command can run under a preset
+    python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
     python -m gbpjpy_bot demo-live                         # live engine on an MT5 DEMO account (Windows)
     python -m gbpjpy_bot check-config                      # config + MT5 server time vs UTC vs Asia/Jerusalem
@@ -43,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the argument parser."""
     parser = argparse.ArgumentParser(prog="gbpjpy-bot", description="DEMO-only GBPJPY rule-based assistant")
     parser.add_argument("--config", type=Path, default=None, help="path to config.yaml (default: search upwards)")
+    parser.add_argument(
+        "--preset",
+        default="strict",
+        help="named settings from config.yaml `presets:` (strict | medium | loose | demo_lab); default strict. "
+        "The DEMO guard is hard-coded in the broker and applies under every preset.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     replay = sub.add_parser("replay-at", help="print the 10 checklist results right after an M1 candle closed")
@@ -77,6 +87,21 @@ def build_parser() -> argparse.ArgumentParser:
     study.add_argument("--check-data-only", action="store_true", help="only load the file and print the data report")
     study.add_argument("--accept-data-warnings", action="store_true", help="continue despite warnings (holes inside windows, failed weekly-open check); duplicates / wrong order / bad OHLC always stop")
     study.add_argument("--no-write", action="store_true", help="do not write study_table.csv, trades and the report to study.output_dir")
+
+    funnel = sub.add_parser("funnel", help="where do the decision instants die? per-check funnel, bug review, example rejections (no rule changed)")
+    funnel.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    funnel.add_argument("--period", choices=("full", "first", "last"), default="full", help="first = the first 70%% only (use it to decide what to relax; keeps the hold-out untouched)")
+    funnel.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
+    funnel.add_argument("--no-write", action="store_true", help="do not write funnel_report.txt / funnel_steps.csv / funnel_candidates.csv")
+
+    sub.add_parser("presets", help="print exactly what each preset changes against strict")
+
+    cmp_presets = sub.add_parser("compare-presets", help="study for several presets side by side (same data, same 70/30 split)")
+    cmp_presets.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    cmp_presets.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
+    cmp_presets.add_argument("--only", nargs="+", default=None, metavar="PRESET", help="presets to run (default: all)")
+    cmp_presets.add_argument("--jobs", type=int, default=1, help="candidate scans to run in parallel processes (default 1)")
+    cmp_presets.add_argument("--no-write", action="store_true", help="do not write the report and tables")
 
     paper = sub.add_parser("paper", help="run the live engine on the paper broker (replays the M1 CSV)")
     paper.add_argument("--csv", type=Path, default=None, help="M1 CSV to use instead of csv_data.m1")
@@ -152,8 +177,12 @@ def _cmd_backtest(cfg: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _cmd_study(cfg: Config, args: argparse.Namespace) -> int:
-    from gbpjpy_bot.backtest.study import run_study, write_study_outputs
+def _load_export(cfg: Config, args: argparse.Namespace) -> "int | tuple[pd.DataFrame, str, list[str]]":
+    """Load and validate the MT5 export for ``study`` / ``funnel``.
+
+    Returns:
+        an exit code if the run must stop, otherwise ``(candles, data report text, notes)``.
+    """
     from gbpjpy_bot.data.mt5_export import DataProblem, load_mt5_export
 
     path = args.csv if args.csv is not None else cfg.resolve_path(cfg.study.csv)
@@ -181,6 +210,16 @@ def _cmd_study(cfg: Config, args: argparse.Namespace) -> int:
             print("\nSTOPPED: data warnings above. Check the export / server-time offset, or re-run with --accept-data-warnings.", file=sys.stderr)
             return EXIT_ERROR
         notes.append("DATA WARNINGS ACCEPTED BY THE USER: " + " | ".join(report.soft_problems))
+    return m1, text, notes
+
+
+def _cmd_study(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.study import run_study, write_study_outputs
+
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, text, notes = loaded
     if args.check_data_only:
         return EXIT_OK
     news = load_news(cfg.resolve_path(cfg.news_blackout.file), cfg.news_blackout)
@@ -195,6 +234,59 @@ def _cmd_study(cfg: Config, args: argparse.Namespace) -> int:
     if not args.no_write:
         out_dir = cfg.resolve_path(cfg.study.output_dir)
         written = write_study_outputs(out_dir, result, text)
+        print(f"\nWrote {len(written)} file(s) to {out_dir}")
+    return EXIT_OK
+
+
+def _cmd_presets(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.presets import render_preset_diff
+
+    print(render_preset_diff(cfg))
+    return EXIT_OK
+
+
+def _cmd_compare_presets(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.presets_study import run_compare, write_compare_outputs
+
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+    news = load_news(cfg.resolve_path(cfg.news_blackout.file), cfg.news_blackout)
+
+    def say(message: str) -> None:
+        print(f"  {message}", file=sys.stderr)
+
+    print("\nComparing presets (one candidate scan per group of presets with identical checks 1-6 / 10; this can take a long time) ...", file=sys.stderr)
+    result = run_compare(cfg, m1, news, args.only or (), notes=notes, jobs=args.jobs, progress=say)
+    print()
+    print(result.text)
+    if not args.no_write:
+        out_dir = cfg.resolve_path(cfg.study.output_dir) / "presets"
+        written = write_compare_outputs(out_dir, result)
+        print(f"\nWrote {len(written)} file(s) to {out_dir}")
+    return EXIT_OK
+
+
+def _cmd_funnel(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.funnel import run_funnel, write_funnel_outputs
+
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+    news = load_news(cfg.resolve_path(cfg.news_blackout.file), cfg.news_blackout)
+
+    def progress(done: int, total: int) -> None:
+        print(f"  scanned {done}/{total} engulfing candles ...", file=sys.stderr)
+
+    print("\nRunning the funnel report (same scan as the study, every instant is analysed; several minutes on a long file) ...", file=sys.stderr)
+    result = run_funnel(cfg, m1, news, notes=notes, progress=progress, period=args.period)
+    print()
+    print(result.render())
+    if not args.no_write:
+        out_dir = cfg.resolve_path(cfg.study.output_dir)
+        written = write_funnel_outputs(out_dir, result)
         print(f"\nWrote {len(written)} file(s) to {out_dir}")
     return EXIT_OK
 
@@ -294,6 +386,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
+        if args.command in ("presets", "compare-presets"):
+            if args.preset != "strict":
+                print("note: --preset is ignored by this command (it always starts from strict)", file=sys.stderr)
+        elif args.preset != "strict":
+            from gbpjpy_bot.presets import apply_preset, preset_diff
+
+            base = cfg
+            cfg = apply_preset(cfg, args.preset)
+            print(
+                f"PRESET '{args.preset}' active: {len(preset_diff(base, cfg))} setting(s) differ from strict "
+                "(run `presets` to list them). The DEMO guard is unaffected.",
+                file=sys.stderr,
+            )
+        if args.command == "presets":
+            return _cmd_presets(cfg, args)
+        if args.command == "compare-presets":
+            return _cmd_compare_presets(cfg, args)
         if args.command == "replay-at":
             return _cmd_replay_at(cfg, args)
         if args.command == "compare-examples":
@@ -302,6 +411,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_backtest(cfg, args)
         if args.command == "study":
             return _cmd_study(cfg, args)
+        if args.command == "funnel":
+            return _cmd_funnel(cfg, args)
         if args.command == "paper":
             return _cmd_paper(cfg, args)
         if args.command == "demo-live":

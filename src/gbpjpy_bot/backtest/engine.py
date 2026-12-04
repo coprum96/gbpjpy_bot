@@ -36,9 +36,9 @@ from gbpjpy_bot.backtest.simulator import MarketArrays, simulate_order
 from gbpjpy_bot.journal.writer import Journal
 from gbpjpy_bot.models import Trade
 from gbpjpy_bot.risk.manager import RiskManager, SymbolSpec
-from gbpjpy_bot.strategy.checklist import evaluate_checklist
+from gbpjpy_bot.strategy.checklist import ChecklistReport, evaluate_checklist
 from gbpjpy_bot.strategy.context import SetupContext, build_context
-from gbpjpy_bot.strategy.m1_trigger import engulfing_flags
+from gbpjpy_bot.strategy.m1_trigger import M1Trigger, engulfing_flags
 from gbpjpy_bot.strategy.news import NewsCalendar
 from gbpjpy_bot.strategy.session import OUTSIDE_WINDOWS, check_session, window_label
 from gbpjpy_bot.data.history import HistoryCache
@@ -73,6 +73,73 @@ class CandidateSet:
     end: pd.Timestamp
     rejected: tuple[dict[str, object], ...] = ()
     """Flat checklist rows of real trigger instants rejected by checks 1-6 / 10 (only if ``keep_rejected``)."""
+
+
+@dataclass(frozen=True)
+class InstantRecord:
+    """What happened to one decision instant in :func:`collect_candidates` (observation only, for the funnel report).
+
+    Attributes:
+        as_of: decision instant (UTC).
+        engulf_index: row of the engulfing candle this instant belongs to.
+        age: M1 candles formed since that candle closed.
+        spread_pips: spread of the last closed candle in pips.
+        spread_over: the spread is above ``spread.max_pips`` (engine pre-filter).
+        block_reason: reason of the hard session blocks (non-trading day, Friday cut-off, rollover); ``""`` if none.
+        history_error: no analysis context could be built (no closed candle before the instant).
+        trigger_state: ``"current"`` (this candle is the live, unbroken trigger), ``"none"`` (no trigger in the trade
+            direction), ``"other_candle"`` (another engulfing candle is the trigger), ``"broken"`` (the entry level was
+            already traded) or ``""`` (not evaluated).
+        report: the 10-point report (``None`` when ``history_error``).
+        kept: the instant became a :class:`Candidate`.
+    """
+
+    as_of: pd.Timestamp
+    engulf_index: int
+    age: int
+    spread_pips: float
+    spread_over: bool
+    block_reason: str
+    history_error: bool
+    trigger_state: str
+    report: Optional[ChecklistReport]
+    kept: bool
+
+
+@dataclass(frozen=True)
+class DecisionEvent:
+    """What :func:`run_variant` did with one candidate (observation only, for the funnel report).
+
+    Attributes:
+        candidate: the replayed candidate.
+        outcome: ``busy`` | ``checklist_failed`` | ``risk_refused`` | ``unfilled`` | ``open_at_end`` | ``trade``.
+        report: checklist of this variant (``None`` for a busy candidate when no observer needs it).
+        detail: exact reason text (risk refusals) or ``""``.
+        sizing_sl_pips: stop distance used for lot sizing (``None`` before sizing).
+        busy_would_pass: for ``busy`` - whether checks 7-9 would have passed.
+        busy_until: for ``busy`` - when the open position / pending order ends.
+        trade: the booked trade for ``trade``.
+    """
+
+    candidate: Candidate
+    outcome: str
+    report: Optional[ChecklistReport] = None
+    detail: str = ""
+    sizing_sl_pips: Optional[float] = None
+    busy_would_pass: Optional[bool] = None
+    busy_until: Optional[pd.Timestamp] = None
+    trade: Optional[Trade] = None
+
+
+def trigger_state(trigger: Optional[M1Trigger], engulf_time: pd.Timestamp) -> str:
+    """Classify the trigger of a decision instant relative to the engulfing candle being walked."""
+    if trigger is None or not trigger.found:
+        return "none"
+    if trigger.candle_time != engulf_time:
+        return "other_candle"
+    if trigger.triggered:
+        return "broken"
+    return "current"
 
 
 @dataclass
@@ -126,6 +193,7 @@ def collect_candidates(
     end: Optional[pd.Timestamp] = None,
     progress: Optional[Callable[[int, int], None]] = None,
     keep_rejected: bool = False,
+    observer: Optional[Callable[[InstantRecord], None]] = None,
 ) -> CandidateSet:
     """Find decision instants whose checks 1-6 and 10 pass (see module docstring).
 
@@ -138,6 +206,9 @@ def collect_candidates(
         progress: optional callback ``(done, total)``.
         keep_rejected: also keep the checklist rows of trigger instants that fail checks 1-6 / 10
             (for the signal journal; costs a little memory).
+        observer: optional callback that receives an :class:`InstantRecord` for every decision instant.  With an
+            observer the cheap pre-filters no longer skip the analysis (so the funnel can count what each rule
+            rejects); the returned candidates are exactly the same.
     """
     pip = cfg.instrument.pip_size
     cache = HistoryCache(m1)
@@ -165,20 +236,30 @@ def collect_candidates(
                 spread_pips = spread_points * cfg.instrument.point_size / pip
             else:
                 spread_pips = cfg.csv_data.simulated_spread_pips
-            if spread_pips > cfg.spread.max_pips + 1e-6 or not check_session(as_of, loosest_session).passed:
+            spread_over = spread_pips > cfg.spread.max_pips + 1e-6
+            session = check_session(as_of, loosest_session)
+            pre_failed = spread_over or not session.passed
+            if pre_failed and observer is None:
                 continue
+            block_reason = "" if session.passed else session.reason
             try:
                 ctx = build_context(cfg, m1, as_of, news=news, cache=cache)
             except ValueError:
+                if observer is not None:
+                    observer(InstantRecord(as_of, int(i), age, spread_pips, spread_over, block_reason, True, "", None, False))
                 continue
-            trigger = ctx.trigger
-            if trigger is None or not trigger.found or trigger.candle_time != m1.index[i] or trigger.triggered:
+            state = trigger_state(ctx.trigger, m1.index[i])
+            if state != "current" and observer is None:
                 continue  # another candle is the current trigger, or the entry level is already broken
             report = evaluate_checklist(ctx, log=False)
-            if set(report.failed_numbers) <= PARAM_CHECKS:
+            live = not pre_failed and state == "current"
+            is_kept = live and set(report.failed_numbers) <= PARAM_CHECKS
+            if is_kept:
                 kept.append(Candidate(as_of, int(i), age, ctx))
-            elif keep_rejected:
+            elif keep_rejected and live:
                 rejected.append(report.as_dict())
+            if observer is not None:
+                observer(InstantRecord(as_of, int(i), age, spread_pips, spread_over, block_reason, False, state, report, is_kept))
         if progress is not None and done % _PROGRESS_EVERY == 0:
             progress(done, len(indices))
     first = m1.index[0] if len(m1) else pd.Timestamp("1970-01-01", tz="UTC")
@@ -222,6 +303,7 @@ def run_variant(
     label: str = "",
     params: Optional[dict[str, object]] = None,
     journal: Optional[Journal] = None,
+    observer: Optional[Callable[[DecisionEvent], None]] = None,
 ) -> BacktestResult:
     """Replay the candidates with ``cfg`` (its session/SL/R:R/breakeven settings) and a fresh risk manager.
 
@@ -232,6 +314,7 @@ def run_variant(
         spec: symbol limits / pip value (default: CSV-mode values from the config).
         label / params: bookkeeping tags stored in the result.
         journal: if given, every evaluated signal (all 10 checks + action) and every trade is appended to it.
+        observer: optional callback that receives a :class:`DecisionEvent` for every candidate (outcomes are not changed).
     """
     spec = spec or default_symbol_spec(cfg)
     pip = cfg.instrument.pip_size
@@ -269,12 +352,17 @@ def run_variant(
             open_trade = None
         if busy_until is not None and now < busy_until:
             counters["busy"] += 1
+            if observer is not None:
+                busy_report = evaluate_checklist(dataclasses.replace(cand.ctx, cfg=cfg), log=False)
+                observer(DecisionEvent(cand, "busy", busy_report, busy_would_pass=busy_report.all_passed, busy_until=busy_until))
             continue
         counters["decisions"] += 1
         ctx = dataclasses.replace(cand.ctx, cfg=cfg)
         report = evaluate_checklist(ctx, log=False)
         if not report.all_passed:
             counters["checklist_failed"] += 1
+            if observer is not None:
+                observer(DecisionEvent(cand, "checklist_failed", report))
             if journal is not None:
                 journal.log_signal(report, action="checklist_failed", reason="; ".join(f"#{i.number} {i.result.reason}" for i in report.failed_items))
             continue
@@ -288,6 +376,8 @@ def run_variant(
         )
         if not decision.allowed:
             counters["risk_refused"] += 1
+            if observer is not None:
+                observer(DecisionEvent(cand, "risk_refused", report, decision.reason, sizing_sl_pips))
             key = decision.reason.split(" (")[0].split(":")[0][:60]
             result.refusals[key] = result.refusals.get(key, 0) + 1
             if journal is not None:
@@ -307,12 +397,16 @@ def run_variant(
         )
         if not sim.filled:
             counters["unfilled"] += 1
+            if observer is not None:
+                observer(DecisionEvent(cand, "unfilled", report, sizing_sl_pips=sizing_sl_pips))
             busy_until = expiry
             if journal is not None:
                 journal.log_signal(report, action="order_not_filled", reason="stop level not reached while the trigger was valid", lot=decision.lot, risk_usd=decision.risk_usd)
             continue
         if not sim.finished:
             counters["open_at_end"] += 1
+            if observer is not None:
+                observer(DecisionEvent(cand, "open_at_end", report, sizing_sl_pips=sizing_sl_pips))
             if journal is not None:
                 journal.log_signal(report, action="open_at_end_of_data", reason="excluded from results", lot=decision.lot, risk_usd=decision.risk_usd)
             break
@@ -352,6 +446,8 @@ def run_variant(
         )
         result.trades.append(trade)
         counters["trades"] += 1
+        if observer is not None:
+            observer(DecisionEvent(cand, "trade", report, sizing_sl_pips=sizing_sl_pips, trade=trade))
         if journal is not None:
             journal.log_signal(report, action="entered", reason=decision.reason, lot=decision.lot, risk_usd=decision.risk_usd)
             journal.log_trade(trade)
@@ -378,6 +474,8 @@ __all__ = [
     "BacktestResult",
     "Candidate",
     "CandidateSet",
+    "DecisionEvent",
+    "InstantRecord",
     "OUTSIDE_WINDOWS",
     "Trade",
     "collect_candidates",
@@ -385,5 +483,6 @@ __all__ = [
     "run_variant",
     "trade_money",
     "trades_to_frame",
+    "trigger_state",
     "variant_config",
 ]

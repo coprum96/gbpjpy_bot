@@ -12,7 +12,7 @@ import os
 import re
 from datetime import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
@@ -550,6 +550,16 @@ class StudyStatisticsCfg(_Section):
     confidence_z: float = Field(gt=0)
 
 
+class StudyFunnelCfg(_Section):
+    """``funnel`` command: how much detail the rejection report prints."""
+
+    top_reasons: int = Field(ge=1)
+    examples: int = Field(ge=1)
+    reason_max_chars: int = Field(ge=20)
+    plausible_median_spread_pips: tuple[float, float]
+    plausible_median_m1_range_pips: tuple[float, float]
+
+
 class StudyCfg(_Section):
     """Step 6: measuring the unchanged rules on a real MT5 export (``study`` command)."""
 
@@ -561,9 +571,17 @@ class StudyCfg(_Section):
     range_days: StudyRangeDaysCfg
     split: StudySplitCfg
     statistics: StudyStatisticsCfg
+    funnel: StudyFunnelCfg
 
     check_csv = field_validator("csv")(_v_path)
     check_output_dir = field_validator("output_dir")(_v_path)
+
+
+class PresetCfg(_Section):
+    """A named set of overrides (``dotted.key: value``) applied on top of the base settings (see ``presets.py``)."""
+
+    description: str
+    overrides: dict[str, Union[bool, int, float, str]]
 
 
 class Config(_Section):
@@ -595,6 +613,7 @@ class Config(_Section):
     examples: ExamplesCfg
     backtest: BacktestCfg
     study: StudyCfg
+    presets: dict[str, PresetCfg]
 
     _root: Path = PrivateAttr(default_factory=Path.cwd)
 
@@ -655,6 +674,9 @@ def load_config(path: Optional[Path] = None) -> Config:
         raise ValueError(f"{config_path} must contain a YAML mapping at the top level")
     cfg = Config.model_validate(raw)
     cfg._root = config_path.resolve().parent
+    from gbpjpy_bot.presets import validate_presets  # local import: presets.py imports this module
+
+    validate_presets(cfg)
     return cfg
 
 
