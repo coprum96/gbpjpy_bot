@@ -34,7 +34,7 @@ from gbpjpy_bot.strategy.zones import (
     build_poc_zones,
     build_psy_zones,
     select_entry_zone,
-    worked_off_before,
+    worked_off_with_tolerance,
 )
 from gbpjpy_bot.timeutils import (
     get_zoneinfo,
@@ -209,7 +209,7 @@ def build_context(
             if cfg.psy_zones.worked_off.reset_new_day:
                 day_start = _local_day_start(as_of, cfg.session.timezone)
                 prior = prior.loc[prior.index >= day_start]
-            worked_off_at = worked_off_before(
+            worked_off_at = worked_off_with_tolerance(
                 entry_zone.zone, chosen, prior, cfg.psy_zones.worked_off, tolerance
             )
 

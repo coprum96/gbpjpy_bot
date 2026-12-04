@@ -78,6 +78,10 @@ psy_zones:
     confirm_timeframe: "M5"
     confirm_close_on_trade_side: true           # M5 candle closes back on the trade side after the touch
     reset_new_day: true                         # zone state resets at the start of the Israel trading day
+    # How many EARLIER completed touch-and-reject episodes of the same zone (same Israel day) are tolerated.
+    # 0 = strict: the first completed episode already makes the zone "worked off".  1 = a zone touched and rejected once
+    # may be used again, and so on.
+    max_prior_touches: 0
   max_distance_to_zone_pips: 0                  # extra tolerance when testing whether price touched a zone (0 = exact band)
   levels_lookaround_pips: 150                   # zones considered for TP search above/below price
 
@@ -134,6 +138,13 @@ stop_loss:
   skip_if_exceeded: true
 
 take_profit:
+  # Where the target is taken from:
+  #   "next_zone_edge" : the nearest opposing PSY/POC zone ahead (zone_edge says which edge)        <- strict
+  #   "next_zone_far"  : the zone AFTER the nearest one (same zone_edge)
+  #   "fixed_r"        : fixed_r x the planned stop distance, whatever the zones are (R:R is then exactly fixed_r,
+  #                      so min_rr must be <= fixed_r or every setup fails check 8)
+  mode: "next_zone_edge"
+  fixed_r: 1.0                                  # used only when mode is "fixed_r"
   target_source: ["psy", "poc"]
   zone_edge: "near"                             # near edge of the next opposing zone (conservative)
   min_rr: 1.2                                   # was 1.5; mentor examples cluster at R:R 1.0-1.5 (sweep: 1.0/1.2/1.5/2.0)
@@ -312,62 +323,102 @@ study:
 
 # ----------------------------------------------------------------------------------------------------------------
 # PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`
-# (any command); `python -m gbpjpy_bot presets` prints exactly what each one changes against `strict`.
+# (any command); `python -m gbpjpy_bot presets [--all]` prints exactly what each one changes against `strict`.
 #
 # * `strict` is the settings above, untouched (it must have no overrides).
 # * Only strategy filters and risk numbers can be overridden (see presets.PRESET_ALLOWED_SECTIONS).  Nothing here can
-#   touch the broker layer: the DEMO guard is hard-coded in broker/mt5_broker.py and no preset can switch it off.
-# * medium / loose / demo_lab VALUES ARE PROVISIONAL.  They were fixed in advance from the rule structure, NOT from the
-#   funnel of the real data (that run was not available when they were written).  Revise them only after reading
-#   `funnel --period first` (first 70% of the data) - never from the last 30%.
-# * Knobs that do NOT simply let more setups through were left out on purpose: m5_confirmation.impulse_lookback_bars and
-#   psy_zones.max_distance_to_zone_pips change WHICH impulse / zone the setup is built on (a different stop, target and
-#   "worked off" state), so a bigger value can lose setups.  Tested: on the pending-long test scenario a 5-pip zone tolerance
-#   removes the setup that strict finds.
+#   touch the broker layer, the session windows or checklist.required_passes: the DEMO guard is hard-coded in
+#   broker/mt5_broker.py and no preset can switch it off.
+# * medium / loose / demo_lab VALUES ARE PROVISIONAL.  They follow the funnel of the FIRST 70% of the data (strict), in the
+#   order of what it cut most; they were fixed before any preset result was seen, and the last 30% was not used.
+#   What the first-70% funnel showed (strict): 209 candidates from 346,531 decision instants (133 distinct engulfing
+#   candles); check 4 "zone already worked off" -55%, check 5 M5 confirmation -97%, check 2 M15 vs H1, check 1 H1 trend;
+#   among the 209: SL > 20 pips kills 140, R:R < 1.2 kills 189 (median SL 25.7, median TP 10.2, median R:R 0.4 - the TP is
+#   the NEAR edge of the next PSY/POC zone).  Spread is not a factor.
+# * The relaxations, one rule each:  (a) psy_zones.worked_off.max_prior_touches - a zone touched and rejected before may be
+#   used again;  (b) more time for the M5 confirmation: m5_confirmation.max_bars_after_pullback (candles) and
+#   m1_trigger.valid_candles (how long the engulfing trigger stays valid, so the M5 candle has time to close; it also keeps the
+#   stop order alive longer and multiplies the decision instants per engulfing candle);  (c) take_profit.mode;
+#   (d) stop_loss.max_distance_pips / take_profit.min_rr.  NOTE (d): SL and R:R overlap (both fail on the same setups), so
+#   relaxing only these two unlocks few trades; and with a fixed-R target the R:R check always passes, which leaves the SL
+#   limit as the binding gate - hence the combined `cd_*` presets.
 # * Risk numbers of strict / medium / loose are identical (0.5%, 3 trades/day, 2 stops in a row or -1% ends the day).
+# * Presets marked `ladder: true` change ONE thing (or one thing plus what it needs) against strict, to read the effect of
+#   each relaxation on its own (`quick-count --presets ...`, `funnel --presets ...`).  They are not run by default.
+# * R:R below 1.0 (or a fixed 1.0R target) needs a win rate above 50% to break even, and more once the spread is paid.
 presets:
   strict:
     description: "The current settings, unchanged."
     overrides: {}
   medium:
-    description: "Slightly softer filters (SL, R:R, spread, pullback / confirmation window, no-chase, weakness). Risk as strict."
+    description: "Slightly softer: (a) 1 earlier touch tolerated, (b) 18 M5 bars / trigger valid 8 candles, (d) SL 25, R:R 1.0. TP as strict. Risk as strict."
     overrides:
+      "psy_zones.worked_off.max_prior_touches": 1
+      "m5_confirmation.max_bars_after_pullback": 18
+      "m1_trigger.valid_candles": 8
       "stop_loss.max_distance_pips": 25
       "take_profit.min_rr": 1.0
-      "spread.max_pips": 5.0
-      "m5_confirmation.min_pullback_pips": 4
-      "m5_confirmation.max_bars_after_pullback": 18
-      "no_chase_rule.min_pullback_pct_of_impulse": 25
-      "trend.weakness.min_impulse_pips": 20
   loose:
-    description: "Clearly softer filters. Risk as strict."
+    description: "Clearly softer: (a) 2 earlier touches, (b) 24 M5 bars / trigger valid 12 candles, (c) TP at the second zone ahead, (d) SL 30, R:R 1.0. Risk as strict."
     overrides:
-      "stop_loss.max_distance_pips": 30
-      "take_profit.min_rr": 0.8
-      "spread.max_pips": 6.0
-      "m5_confirmation.min_pullback_pips": 3
+      "psy_zones.worked_off.max_prior_touches": 2
       "m5_confirmation.max_bars_after_pullback": 24
-      "m5_confirmation.min_impulse_pips": 12
-      "no_chase_rule.min_pullback_pct_of_impulse": 15
-      "no_chase_rule.min_distance_from_extreme_pips": 6
-      "m1_trigger.body_min_pct_of_range": 40
-      "m1_trigger.body_min_pips": 1.5
-      "trend.weakness.weakness_blocks_entry": false
+      "m1_trigger.valid_candles": 12
+      "take_profit.mode": "next_zone_far"
+      "stop_loss.max_distance_pips": 30
+      "take_profit.min_rr": 1.0
   demo_lab:
     description: "DEMO experimentation only: filters as loose, softer risk (1% per trade, -5% daily stop, 2-stops rule off, 5 trades/day)."
     overrides:
-      "stop_loss.max_distance_pips": 30
-      "take_profit.min_rr": 0.8
-      "spread.max_pips": 6.0
-      "m5_confirmation.min_pullback_pips": 3
+      "psy_zones.worked_off.max_prior_touches": 2
       "m5_confirmation.max_bars_after_pullback": 24
-      "m5_confirmation.min_impulse_pips": 12
-      "no_chase_rule.min_pullback_pct_of_impulse": 15
-      "no_chase_rule.min_distance_from_extreme_pips": 6
-      "m1_trigger.body_min_pct_of_range": 40
-      "m1_trigger.body_min_pips": 1.5
-      "trend.weakness.weakness_blocks_entry": false
+      "m1_trigger.valid_candles": 12
+      "take_profit.mode": "next_zone_far"
+      "stop_loss.max_distance_pips": 30
+      "take_profit.min_rr": 1.0
       "risk.risk_per_trade_pct": 1.0
       "risk.daily_loss_limit_pct": 5.0
       "risk.max_consecutive_stops": 1000      # "2 stops in a row" rule off (a day has at most 5 trades anyway)
       "risk.max_trades_per_day": 5
+
+  # ---- single-relaxation experiments (ladder) -------------------------------------------------------------------------
+  a_retouch_1:
+    ladder: true
+    description: "(a) one earlier touch of a zone tolerated; everything else strict."
+    overrides: {"psy_zones.worked_off.max_prior_touches": 1}
+  a_retouch_2:
+    ladder: true
+    description: "(a) two earlier touches tolerated; everything else strict."
+    overrides: {"psy_zones.worked_off.max_prior_touches": 2}
+  b_bars_24:
+    ladder: true
+    description: "(b) the M5 confirmation may come up to 24 M5 bars after the pullback extreme; everything else strict."
+    overrides: {"m5_confirmation.max_bars_after_pullback": 24}
+  b_trigger_10:
+    ladder: true
+    description: "(b) the engulfing trigger stays valid 10 M1 candles (more time for the M5 close); everything else strict."
+    overrides: {"m1_trigger.valid_candles": 10}
+  c_fixed_r_1_0:
+    ladder: true
+    description: "(c) target = 1.0R (min R:R must be 1.0 for that to pass); everything else strict."
+    overrides: {"take_profit.mode": "fixed_r", "take_profit.fixed_r": 1.0, "take_profit.min_rr": 1.0}
+  c_fixed_r_1_5:
+    ladder: true
+    description: "(c) target = 1.5R; everything else strict."
+    overrides: {"take_profit.mode": "fixed_r", "take_profit.fixed_r": 1.5}
+  c_next_zone_far:
+    ladder: true
+    description: "(c) target = the zone after the nearest one; everything else strict."
+    overrides: {"take_profit.mode": "next_zone_far"}
+  d_sl30_rr1:
+    ladder: true
+    description: "(d) only SL limit 30 pips and min R:R 1.0; everything else strict."
+    overrides: {"stop_loss.max_distance_pips": 30, "take_profit.min_rr": 1.0}
+  cd_fixed_r_1_0_sl30:
+    ladder: true
+    description: "(c)+(d) target 1.0R with SL limit 30 and min R:R 1.0 (with a fixed target the SL limit is the binding gate)."
+    overrides: {"take_profit.mode": "fixed_r", "take_profit.fixed_r": 1.0, "take_profit.min_rr": 1.0, "stop_loss.max_distance_pips": 30}
+  cd_fixed_r_1_5_sl30:
+    ladder: true
+    description: "(c)+(d) target 1.5R with SL limit 30."
+    overrides: {"take_profit.mode": "fixed_r", "take_profit.fixed_r": 1.5, "stop_loss.max_distance_pips": 30}

@@ -119,3 +119,56 @@ def test_missing_structure_has_no_sl(base_cfg) -> None:
 
 def test_estimate_flag_is_carried(base_cfg) -> None:
     assert _plan(base_cfg, estimate=True).entry_is_estimate
+
+
+# --------------------------------------------------------------------------- TP modes
+def test_default_tp_mode_is_the_current_behaviour(base_cfg) -> None:
+    assert base_cfg.take_profit.mode == "next_zone_edge"
+
+
+@pytest.mark.parametrize("r", [1.0, 1.5])
+def test_fixed_r_target_is_r_times_the_stop_distance_whatever_the_zones(base_cfg, r) -> None:
+    cfg = override(base_cfg, take_profit__mode="fixed_r", take_profit__fixed_r=r)
+    plan = _plan(cfg, zones=(PSY_UP, PSY_FAR))
+    assert plan.sl_pips == pytest.approx(10.0)
+    assert plan.tp == pytest.approx(189.765 + r * 0.10)
+    assert plan.tp_pips == pytest.approx(r * 10.0)
+    assert plan.rr == pytest.approx(r)
+    assert plan.tp_zone is None and "fixed" in plan.tp_reason
+    assert _plan(cfg, zones=()).tp == pytest.approx(plan.tp)  # no zone needed
+
+
+def test_fixed_r_short_target_is_below_the_entry(base_cfg) -> None:
+    cfg = override(base_cfg, take_profit__mode="fixed_r", take_profit__fixed_r=1.5)
+    plan = _plan(cfg, direction="short", entry=190.235, zones=())
+    assert plan.tp == pytest.approx(190.235 - 1.5 * plan.sl_pips * PIP)
+    assert plan.rr == pytest.approx(1.5)
+
+
+def test_fixed_r_must_be_positive(base_cfg) -> None:
+    with pytest.raises(ValueError):
+        override(base_cfg, take_profit__fixed_r=0.0)
+    with pytest.raises(ValueError):
+        override(base_cfg, take_profit__mode="halfway")
+
+
+def test_next_zone_far_takes_the_zone_after_the_nearest_one(base_cfg) -> None:
+    cfg = override(base_cfg, take_profit__mode="next_zone_far")
+    plan = _plan(cfg, zones=(PSY_FAR, PSY_UP, POC_NEAR))
+    assert plan.tp_zone is PSY_UP and plan.tp == pytest.approx(189.95)  # POC (189.85) is the nearest, PSY_UP the next
+    nearest = _plan(base_cfg, zones=(PSY_FAR, PSY_UP, POC_NEAR))
+    assert nearest.tp_zone is POC_NEAR and plan.tp > nearest.tp
+    assert plan.rr > nearest.rr
+
+
+def test_next_zone_far_without_a_second_zone_has_no_target(base_cfg) -> None:
+    cfg = override(base_cfg, take_profit__mode="next_zone_far")
+    plan = _plan(cfg, zones=(PSY_UP,))
+    assert plan.tp is None and plan.rr is None and "second" in plan.tp_reason
+
+
+def test_next_zone_far_short_mirror(base_cfg) -> None:
+    cfg = override(base_cfg, take_profit__mode="next_zone_far")
+    plan = _plan(cfg, direction="short", entry=190.235, zones=(PSY_UP, PSY_DOWN, POC_NEAR))
+    assert plan.tp_zone is POC_NEAR  # below 190.235: PSY_UP 190.05 is nearest, POC 189.91 is the second
+    assert plan.tp == pytest.approx(189.91)

@@ -7,10 +7,11 @@ import shutil
 import pandas as pd
 import pytest
 
-from gbpjpy_bot.backtest.funnel import run_funnel
+from gbpjpy_bot.backtest.funnel import ALL, STAGE1_STEPS, STAGE2_STEPS, run_funnel, run_funnel_presets, write_preset_funnel_outputs
 from gbpjpy_bot.backtest.presets_study import (
     group_presets,
     hold_out_verdicts,
+    quick_count,
     run_compare,
     scan_signature,
     worst_periods,
@@ -34,6 +35,19 @@ from conftest import PROJECT_ROOT, override
 from test_mt5_broker import FakeMT5, make_broker
 
 NAMES = ["strict", "medium", "loose", "demo_lab"]
+LADDER = {
+    "a_retouch_1": {"psy_zones.worked_off.max_prior_touches"},
+    "a_retouch_2": {"psy_zones.worked_off.max_prior_touches"},
+    "b_bars_24": {"m5_confirmation.max_bars_after_pullback"},
+    "b_trigger_10": {"m1_trigger.valid_candles"},
+    "c_fixed_r_1_0": {"take_profit.mode", "take_profit.min_rr"},
+    "c_fixed_r_1_5": {"take_profit.mode", "take_profit.fixed_r"},
+    "c_next_zone_far": {"take_profit.mode"},
+    "d_sl30_rr1": {"stop_loss.max_distance_pips", "take_profit.min_rr"},
+    "cd_fixed_r_1_0_sl30": {"take_profit.mode", "take_profit.min_rr", "stop_loss.max_distance_pips"},
+    "cd_fixed_r_1_5_sl30": {"take_profit.mode", "take_profit.fixed_r", "stop_loss.max_distance_pips"},
+}
+ALL_NAMES = NAMES + list(LADDER)
 RISK_KEYS = ("risk_per_trade_pct", "max_trades_per_day", "max_consecutive_stops", "daily_loss_limit_pct")
 
 
@@ -69,16 +83,39 @@ def test_demo_lab_filters_equal_loose_and_only_risk_differs_from_loose(base_cfg)
     assert changed == {f"risk.{k}" for k in RISK_KEYS}
 
 
-def test_medium_sits_between_strict_and_loose_on_the_shared_filters(base_cfg) -> None:
+def test_medium_sits_between_strict_and_loose_on_each_relaxation(base_cfg) -> None:
     strict, medium, loose = (apply_preset(base_cfg, n) for n in ("strict", "medium", "loose"))
+    assert strict.psy_zones.worked_off.max_prior_touches == 0  # strict keeps the current behaviour
+    assert strict.psy_zones.worked_off.max_prior_touches < medium.psy_zones.worked_off.max_prior_touches < loose.psy_zones.worked_off.max_prior_touches
+    assert strict.m5_confirmation.max_bars_after_pullback < medium.m5_confirmation.max_bars_after_pullback < loose.m5_confirmation.max_bars_after_pullback
+    assert strict.m1_trigger.valid_candles < medium.m1_trigger.valid_candles < loose.m1_trigger.valid_candles
     assert strict.stop_loss.max_distance_pips < medium.stop_loss.max_distance_pips < loose.stop_loss.max_distance_pips
-    assert strict.take_profit.min_rr > medium.take_profit.min_rr > loose.take_profit.min_rr
-    assert strict.spread.max_pips < medium.spread.max_pips < loose.spread.max_pips
+    assert strict.take_profit.min_rr >= medium.take_profit.min_rr >= loose.take_profit.min_rr
+    assert (strict.take_profit.mode, medium.take_profit.mode, loose.take_profit.mode) == ("next_zone_edge", "next_zone_edge", "next_zone_far")
+    assert strict.spread == medium.spread == loose.spread  # the funnel showed spread is not a factor
     assert len(preset_diff(strict, medium)) < len(preset_diff(strict, loose))
 
 
+def test_every_preset_with_a_fixed_r_target_can_pass_check_8(base_cfg) -> None:
+    """With ``fixed_r`` the planned R:R is exactly ``fixed_r``: a larger ``min_rr`` would reject every setup."""
+    for name in ALL_NAMES:
+        tp = apply_preset(base_cfg, name).take_profit
+        if tp.mode == "fixed_r":
+            assert tp.min_rr <= tp.fixed_r, name
+
+
+def test_ladder_presets_each_change_exactly_their_one_relaxation(base_cfg) -> None:
+    assert preset_names(base_cfg, ladder=True) == ALL_NAMES
+    assert preset_names(base_cfg) == NAMES  # the ladder is hidden by default
+    for name, keys in LADDER.items():
+        assert base_cfg.presets[name].ladder is True
+        assert {k for k, _, _ in preset_diff(base_cfg, apply_preset(base_cfg, name))} == keys, name
+        assert apply_preset(base_cfg, name).risk == base_cfg.risk
+    assert not any(base_cfg.presets[n].ladder for n in NAMES)
+
+
 def test_presets_only_touch_allowed_sections_and_never_the_broker_or_session(base_cfg) -> None:
-    for name in NAMES:
+    for name in ALL_NAMES:
         for dotted in base_cfg.presets[name].overrides:
             assert dotted.split(".")[0] in PRESET_ALLOWED_SECTIONS
         changed = {k.split(".")[0] for k, _, _ in preset_diff(base_cfg, apply_preset(base_cfg, name))}
@@ -94,6 +131,12 @@ def test_the_diff_is_computed_from_the_resulting_configs(base_cfg) -> None:
     assert "(identical to strict)" in text  # strict
     assert "DEMO guard is not a setting" in text
     assert render_preset_diff(base_cfg, ["medium"]).count("\n\nmedium:") == 1
+    assert "psy_zones.worked_off.max_prior_touches" in text and "take_profit.mode" in text
+    assert "a_retouch_1" not in text.split("(single-relaxation experiments not shown:")[0]  # hidden by default
+    assert "single-relaxation experiments not shown" in text and "presets --all" in text
+    everything = render_preset_diff(base_cfg, ladder=True)
+    assert all(f"\n\n{name}:" in everything for name in ALL_NAMES[1:])
+    assert "not shown" not in everything
 
 
 # ======================================================================================= validation
@@ -124,7 +167,7 @@ def test_unknown_preset_name_is_an_error_on_the_command_line(capsys) -> None:
 
 
 # ===================================================================================== DEMO guard
-@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("name", ALL_NAMES)
 @pytest.mark.parametrize("mode", [1, 2])
 def test_no_preset_can_place_an_order_on_a_non_demo_account(base_cfg, name, mode) -> None:
     cfg = apply_preset(base_cfg, name)
@@ -158,8 +201,18 @@ def test_scan_signature_ignores_swappable_filters_and_risk_but_not_confirmation_
     assert scan_signature(same) == scan_signature(base_cfg)
     assert scan_signature(override(base_cfg, m5_confirmation__min_pullback_pips=3)) != scan_signature(base_cfg)
     assert scan_signature(override(base_cfg, no_chase_rule__min_pullback_pct_of_impulse=15)) != scan_signature(base_cfg)
+    # the new relaxations change which candidates exist (or their plan), so they must not share a scan
+    for change in (
+        {"psy_zones__worked_off__max_prior_touches": 1},
+        {"m5_confirmation__max_bars_after_pullback": 18},
+        {"m1_trigger__valid_candles": 8},
+        {"take_profit__mode": "next_zone_far"},
+        {"take_profit__fixed_r": 1.5},
+    ):
+        assert scan_signature(override(base_cfg, **change)) != scan_signature(base_cfg), change
     configs = {n: apply_preset(base_cfg, n) for n in NAMES}
     assert group_presets(configs) == [["strict"], ["medium"], ["loose", "demo_lab"]]
+    assert group_presets({n: apply_preset(base_cfg, n) for n in ("strict", "d_sl30_rr1", "a_retouch_1")}) == [["strict", "d_sl30_rr1"], ["a_retouch_1"]]
 
 
 def test_a_shared_scan_gives_the_same_study_as_an_independent_one(base_cfg) -> None:
@@ -297,3 +350,103 @@ def test_compare_presets_command_end_to_end(tmp_path, capsys) -> None:
     assert "SIDE BY SIDE" in out and "demo_lab" in out and "Worst week: R" in out
     folder = tmp_path / "journal" / "study" / "presets"
     assert {p.name for p in folder.iterdir()} >= {"presets_report.txt", "presets_table.csv", "presets_worst_periods.csv", "trades_strict.csv", "trades_demo_lab.csv"}
+
+
+# ===================================================================================== quick-count
+def _first_part_frame() -> pd.DataFrame:
+    """The pending-long scenario followed by four flat days, so that the setup sits in the FIRST 70% of the span."""
+    from conftest import flat_minutes
+
+    scenario = build_pending_long_scenario(outcome="win")
+    tail = flat_minutes(str(scenario.index[-1] + pd.Timedelta(minutes=1)), 4 * 24 * 60, float(scenario["close"].iloc[-1]))
+    return pd.concat([scenario, tail])
+
+
+def test_quick_count_matches_the_study_on_the_first_part_and_never_looks_at_the_last(base_cfg) -> None:
+    frame = _first_part_frame()
+    result = quick_count(base_cfg, frame, None, ["strict", "medium", "d_sl30_rr1"])
+    for name in ("strict", "medium", "d_sl30_rr1"):
+        study = run_study(apply_preset(base_cfg, name), frame)
+        first_trades = study.trades["both_first_net"]
+        assert result.counts[name].trades == len(first_trades), name
+        assert result.counts[name].trades_per_week == pytest.approx(len(first_trades) / result.weeks)
+    assert result.counts["strict"].trades == 1 and result.counts["strict"].candidate_setups == 1
+    assert result.counts["strict"].scan_group == result.counts["d_sl30_rr1"].scan_group != result.counts["medium"].scan_group
+    text = result.text
+    assert "FIRST 70% only" in text and "hold-out is not scanned" in text
+    assert "Trades per week" in text and "50% to break even" in text
+    assert "LAST 30%" not in text and "Win rate" not in text
+
+
+def test_quick_count_scans_only_the_first_part(base_cfg) -> None:
+    last_only = build_pending_long_scenario(outcome="win")  # its setup is in the last 30% of its span
+    result = quick_count(base_cfg, last_only, None, ["strict"])
+    assert result.counts["strict"].candidate_instants == 0 and result.counts["strict"].trades == 0
+
+
+def test_quick_count_flags_small_samples(base_cfg) -> None:
+    text = quick_count(base_cfg, _first_part_frame(), None, ["strict"]).text
+    assert "1*" in text and "fewer than 30 trades" in text
+
+
+def _project_with_export(tmp_path, frame):
+    from mt5_helpers import write_mt5_export
+
+    shutil.copy(PROJECT_ROOT / "config.yaml", tmp_path / "config.yaml")
+    (tmp_path / "data").mkdir()
+    shutil.copy(PROJECT_ROOT / "data" / "news.csv", tmp_path / "data" / "news.csv")
+    write_mt5_export(frame, tmp_path / "data" / "GBPJPY_M1.csv")
+    return ["--config", str(tmp_path / "config.yaml")]
+
+
+def test_quick_count_command(tmp_path, capsys) -> None:
+    cfg_arg = _project_with_export(tmp_path, _first_part_frame())
+    assert main([*cfg_arg, "quick-count", "--accept-data-warnings", "--preset", "strict"]) == 0
+    one = capsys.readouterr().out
+    assert "QUICK COUNT" in one and "strict" in one and "LAST 30%" not in one
+    assert main([*cfg_arg, "quick-count", "--accept-data-warnings", "--presets", "main", "--period", "first"]) == 0
+    many = capsys.readouterr().out
+    assert all(name in many for name in NAMES)
+    assert main([*cfg_arg, "--preset", "medium", "quick-count", "--accept-data-warnings"]) == 0  # default = the global preset
+    assert "medium" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main([*cfg_arg, "quick-count", "--period", "last"])  # the last 30% cannot be requested here
+    assert main([*cfg_arg, "quick-count", "--accept-data-warnings", "--presets", "nope"]) == 2
+    assert not (tmp_path / "journal" / "study").exists()  # nothing written, no hold-out output
+
+
+# ================================================================================ funnel per preset
+def test_funnel_counts_distinct_setups_per_step(base_cfg) -> None:
+    frame = _first_part_frame()
+    result = run_funnel(base_cfg, frame, period="first")
+    stage1 = result.stage1
+    steps = list(stage1.steps[ALL].values())
+    assert steps[0].setups_in == len(stage1.setups[ALL]) >= 1
+    assert all(t.setups_in <= t.entered for t in steps)
+    assert all(a.setups_in >= b.setups_in for a, b in zip(steps, steps[1:]))  # a setup cannot enter a later step without the earlier one
+    table = result.tables[ALL]
+    assert table.steps[0].setups_in == table.setups
+    assert all(a.setups_in >= b.setups_in for a, b in zip(table.steps, table.steps[1:]))
+    assert "Setups in" in result.text and "Instants in" in result.text
+    assert {"setups_in"} <= set(result.step_rows[0])
+
+
+def test_funnel_presets_grid_shows_instants_and_setups_reaching_each_step(base_cfg, tmp_path) -> None:
+    frame = _first_part_frame()
+    names = ["strict", "b_trigger_10", "d_sl30_rr1"]
+    result = run_funnel_presets(base_cfg, names, frame, period="first")
+    text = result.text
+    assert "FUNNEL PER PRESET (period: first" in text and "-> candidates" in text and "-> TRADES" in text
+    assert all(name in text for name in names)
+    rows = {(r["step"], r["preset"]): (r["instants"], r["setups"]) for r in result.grid_rows}
+    n_steps = len(STAGE1_STEPS) + 1 + len(STAGE2_STEPS) + 1
+    assert len(result.grid_rows) == n_steps * len(names)
+    # a longer trigger validity gives more instants per engulfing candle, but the same distinct setups at the start
+    first_step = STAGE1_STEPS[0][1].strip()
+    assert rows[(first_step, "b_trigger_10")][0] == 2 * rows[(first_step, "strict")][0]
+    assert rows[(first_step, "b_trigger_10")][1] == rows[(first_step, "strict")][1]
+    # presets that differ only in SL / R:R share the whole of stage 1 and differ only in stage 2
+    for key, label in STAGE1_STEPS:
+        assert rows[(label.strip(), "d_sl30_rr1")] == rows[(label.strip(), "strict")]
+    written = write_preset_funnel_outputs(tmp_path, result)
+    assert {p.name for p in written} >= {"funnel_presets_grid.csv", "funnel_report_strict.txt", "funnel_steps_d_sl30_rr1.csv"}

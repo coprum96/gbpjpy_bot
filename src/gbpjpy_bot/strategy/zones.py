@@ -176,18 +176,20 @@ def select_entry_zone(
     return best
 
 
-def worked_off_before(
+def worked_off_episodes(
     zone: Zone,
     direction: Direction,
     candles: pd.DataFrame,
     cfg: WorkedOffCfg,
     tolerance: float = 0.0,
-) -> Optional[pd.Timestamp]:
-    """Return the open time of the candle that first completed a "worked off" episode, if any.
+    limit: Optional[int] = None,
+) -> list[pd.Timestamp]:
+    """Open times of the candles that completed a "worked off" episode (touch of the zone and a close back), in order.
 
     An episode starts when a candle overlaps the zone after the previous candle
     closed on the trade side (above the zone for longs, below for shorts); it
-    completes when a candle closes back on the trade side.
+    completes when a candle closes back on the trade side.  After a completed
+    episode the search starts over, so a later touch counts as a new episode.
 
     Args:
         zone: the zone.
@@ -195,7 +197,9 @@ def worked_off_before(
         candles: closed candles (``worked_off.confirm_timeframe``) *before* the current touch.
         cfg: ``psy_zones.worked_off`` settings.
         tolerance: touch tolerance in price.
+        limit: stop after this many episodes (``None`` = all).
     """
+    episodes: list[pd.Timestamp] = []
     in_touch = False
     previous_close: Optional[float] = None
     for time, row in zip(candles.index, candles.itertuples(index=False)):
@@ -211,5 +215,37 @@ def worked_off_before(
             continue
         closed_back = row.close > zone.high if direction == "long" else row.close < zone.low
         if closed_back or not cfg.confirm_close_on_trade_side:
-            return time
-    return None
+            episodes.append(time)
+            in_touch = False
+            if limit is not None and len(episodes) >= limit:
+                break
+    return episodes
+
+
+def worked_off_before(
+    zone: Zone,
+    direction: Direction,
+    candles: pd.DataFrame,
+    cfg: WorkedOffCfg,
+    tolerance: float = 0.0,
+) -> Optional[pd.Timestamp]:
+    """Open time of the candle that first completed a "worked off" episode, if any (see :func:`worked_off_episodes`)."""
+    found = worked_off_episodes(zone, direction, candles, cfg, tolerance, limit=1)
+    return found[0] if found else None
+
+
+def worked_off_with_tolerance(
+    zone: Zone,
+    direction: Direction,
+    candles: pd.DataFrame,
+    cfg: WorkedOffCfg,
+    tolerance: float = 0.0,
+) -> Optional[pd.Timestamp]:
+    """The zone counts as worked off only after MORE than ``cfg.max_prior_touches`` completed episodes.
+
+    ``max_prior_touches = 0`` (strict) is the original rule: the first completed episode already blocks the zone.
+    Returns the time of the episode that exceeded the tolerance, or ``None`` if the zone may still be used.
+    """
+    needed = cfg.max_prior_touches + 1
+    found = worked_off_episodes(zone, direction, candles, cfg, tolerance, limit=needed)
+    return found[needed - 1] if len(found) >= needed else None

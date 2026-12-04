@@ -190,6 +190,8 @@ class WorkedOffCfg(_Section):
     confirm_timeframe: str
     confirm_close_on_trade_side: bool
     reset_new_day: bool
+    max_prior_touches: int = Field(ge=0)
+    """How many earlier completed touch-and-reject episodes of a zone are tolerated (0 = the first one blocks it)."""
 
     check_confirm_timeframe = field_validator("confirm_timeframe")(_v_tf)
 
@@ -292,6 +294,9 @@ class PartialCloseCfg(_Section):
 
 
 class TakeProfitCfg(_Section):
+    mode: Literal["next_zone_edge", "fixed_r", "next_zone_far"]
+    """``next_zone_edge``: nearest opposing zone ahead; ``next_zone_far``: the zone after it; ``fixed_r``: ``fixed_r`` x the stop distance."""
+    fixed_r: float = Field(gt=0)
     target_source: list[Literal["psy", "poc"]]
     zone_edge: Literal["near", "far", "center"]
     min_rr: float = Field(gt=0)
@@ -582,6 +587,8 @@ class PresetCfg(_Section):
 
     description: str
     overrides: dict[str, Union[bool, int, float, str]]
+    ladder: bool = False
+    """``True`` = a single-relaxation experiment (not one of the four main presets); hidden from defaults."""
 
 
 class Config(_Section):

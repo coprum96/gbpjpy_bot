@@ -11,6 +11,8 @@ from gbpjpy_bot.strategy.zones import (
     build_psy_zones,
     select_entry_zone,
     worked_off_before,
+    worked_off_episodes,
+    worked_off_with_tolerance,
 )
 
 from conftest import flat_minutes, make_candles, override
@@ -193,3 +195,41 @@ def test_touch_alone_suffices_when_close_is_not_required(base_cfg) -> None:
     cfg = override(base_cfg, psy_zones__worked_off__confirm_close_on_trade_side=False)
     candles = _m5([(189.95, 189.96, 189.88, 189.90), (189.90, 189.91, 189.74, 189.76)])
     assert worked_off_before(ZONE, "long", candles, cfg.psy_zones.worked_off) == candles.index[1]
+
+
+# --------------------------------------------------------------------------- repeated touches (max_prior_touches)
+def _two_episodes() -> pd.DataFrame:
+    return _m5(
+        [
+            (189.95, 189.96, 189.88, 189.90),  # above the zone
+            (189.90, 189.91, 189.72, 189.85),  # episode 1: touch and close back above
+            (189.85, 189.87, 189.72, 189.86),  # episode 2: touched again from above and rejected again
+            (189.86, 189.90, 189.84, 189.88),  # stays above
+        ]
+    )
+
+
+def test_episodes_are_listed_in_order_and_the_search_restarts_after_each(base_cfg) -> None:
+    candles = _two_episodes()
+    cfg = base_cfg.psy_zones.worked_off
+    assert worked_off_episodes(ZONE, "long", candles, cfg) == [candles.index[1], candles.index[2]]
+    assert worked_off_episodes(ZONE, "long", candles, cfg, limit=1) == [candles.index[1]]
+    assert worked_off_before(ZONE, "long", candles, cfg) == candles.index[1]  # unchanged: the first episode
+
+
+def test_strict_tolerates_no_earlier_touch_and_each_extra_touch_allows_one_more_episode(base_cfg) -> None:
+    candles = _two_episodes()
+    assert base_cfg.psy_zones.worked_off.max_prior_touches == 0
+    at = lambda n: worked_off_with_tolerance(  # noqa: E731
+        ZONE, "long", candles, override(base_cfg, psy_zones__worked_off__max_prior_touches=n).psy_zones.worked_off
+    )
+    assert at(0) == candles.index[1]  # strict: the first episode blocks the zone (the original rule)
+    assert at(1) == candles.index[2]  # one earlier touch tolerated: the second blocks it
+    assert at(2) is None  # two tolerated, only two happened: the zone may be used
+    one_touch = candles.iloc[:2]
+    assert worked_off_with_tolerance(ZONE, "long", one_touch, override(base_cfg, psy_zones__worked_off__max_prior_touches=1).psy_zones.worked_off) is None
+
+
+def test_max_prior_touches_cannot_be_negative(base_cfg) -> None:
+    with pytest.raises(ValueError):
+        override(base_cfg, psy_zones__worked_off__max_prior_touches=-1)

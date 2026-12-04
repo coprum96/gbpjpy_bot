@@ -2,8 +2,9 @@
 
 * **SL** = beyond the pullback extreme (the invalidation swing) by
   ``buffer_pips`` plus (optionally) the current spread.
-* **TP** = the nearest opposing PSY/POC zone edge ahead of the entry
-  (``take_profit.target_source`` / ``zone_edge``).
+* **TP** by ``take_profit.mode``: ``next_zone_edge`` = the nearest opposing PSY/POC zone edge ahead of the entry
+  (``target_source`` / ``zone_edge``); ``next_zone_far`` = the same for the zone after the nearest one; ``fixed_r`` =
+  ``fixed_r`` x the stop distance (independent of zones).
 * **R:R** = TP distance / SL distance.
 """
 
@@ -100,16 +101,29 @@ def build_plan(
                 f"distance {sl_pips:.1f} pips"
             )
 
-    tp, tp_zone = _next_target(direction, entry, zones, tp_cfg)
+    tp: Optional[float]
+    tp_zone: Optional[Zone] = None
     tp_pips: Optional[float] = None
     rr: Optional[float] = None
-    if tp is None:
-        tp_reason = f"no {'/'.join(tp_cfg.target_source)} zone ahead of the entry"
+    if tp_cfg.mode == "fixed_r":
+        if sl_pips is None:
+            tp, tp_reason = None, f"fixed {tp_cfg.fixed_r:g}R target needs a stop distance: {sl_reason}"
+        else:
+            tp_pips = tp_cfg.fixed_r * sl_pips
+            tp = entry + tp_pips * pip_size if direction == "long" else entry - tp_pips * pip_size
+            tp_reason = f"TP {tp:.3f} = fixed {tp_cfg.fixed_r:g}R ({tp_cfg.fixed_r:g} x {sl_pips:.1f} pips); distance {tp_pips:.1f} pips"
     else:
-        tp_pips = abs(tp - entry) / pip_size
-        tp_reason = f"TP {tp:.3f} = {tp_cfg.zone_edge} edge of {tp_zone.label if tp_zone else '?'}; distance {tp_pips:.1f} pips"
-        if sl_pips:
-            rr = tp_pips / sl_pips
+        skip = 1 if tp_cfg.mode == "next_zone_far" else 0
+        tp, tp_zone = _next_target(direction, entry, zones, tp_cfg, skip=skip)
+        sources = "/".join(tp_cfg.target_source)
+        if tp is None:
+            tp_reason = f"no {sources} zone ahead of the entry" if not skip else f"no second {sources} zone ahead of the entry"
+        else:
+            tp_pips = abs(tp - entry) / pip_size
+            second = "second zone ahead, " if skip else ""
+            tp_reason = f"TP {tp:.3f} = {tp_cfg.zone_edge} edge of {second}{tp_zone.label if tp_zone else '?'}; distance {tp_pips:.1f} pips"
+    if tp is not None and sl_pips:
+        rr = (tp_pips or 0.0) / sl_pips
 
     return TradePlan(
         direction=direction,
@@ -128,19 +142,17 @@ def build_plan(
 
 
 def _next_target(
-    direction: Direction, entry: float, zones: Sequence[Zone], cfg: TakeProfitCfg
+    direction: Direction, entry: float, zones: Sequence[Zone], cfg: TakeProfitCfg, *, skip: int = 0
 ) -> tuple[Optional[float], Optional[Zone]]:
-    """Nearest zone edge strictly ahead of ``entry`` among the allowed sources."""
-    best_price: Optional[float] = None
-    best_zone: Optional[Zone] = None
+    """Zone edge strictly ahead of ``entry`` among the allowed sources: the nearest (``skip=0``) or the one after it."""
+    ahead: list[tuple[float, Zone]] = []
     for zone in zones:
         if zone.source not in cfg.target_source:
             continue
         price = zone.tp_edge(direction, cfg.zone_edge)
-        ahead = price > entry if direction == "long" else price < entry
-        if not ahead:
-            continue
-        closer = best_price is None or (price < best_price if direction == "long" else price > best_price)
-        if closer:
-            best_price, best_zone = price, zone
-    return best_price, best_zone
+        if (price > entry) if direction == "long" else (price < entry):
+            ahead.append((price, zone))
+    ahead.sort(key=lambda item: item[0] if direction == "long" else -item[0])
+    if len(ahead) <= skip:
+        return None, None
+    return ahead[skip]

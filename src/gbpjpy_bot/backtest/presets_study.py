@@ -13,6 +13,7 @@ Trade attribution, costs and the R definition are those of the study (net = SPRE
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from concurrent.futures import ProcessPoolExecutor
@@ -22,9 +23,10 @@ from typing import Callable, Optional, Sequence
 
 import pandas as pd
 
-from gbpjpy_bot.backtest.engine import CandidateSet, Trade, collect_candidates, trades_to_frame
+from gbpjpy_bot.backtest.engine import CandidateSet, Trade, collect_candidates, run_variant, trades_to_frame
 from gbpjpy_bot.backtest.metrics import RStats, r_stats
-from gbpjpy_bot.backtest.study import StudyResult, run_study, scopes_for
+from gbpjpy_bot.backtest.simulator import MarketArrays
+from gbpjpy_bot.backtest.study import StudyResult, _scope_config, run_study, scopes_for, split_boundary
 from gbpjpy_bot.config import Config, apply_overrides
 from gbpjpy_bot.presets import STRICT, apply_preset, preset_names, render_preset_diff
 from gbpjpy_bot.strategy.news import NewsCalendar
@@ -342,3 +344,118 @@ def write_compare_outputs(out_dir: Path, result: CompareResult) -> list[Path]:
         (frame if len(frame) else pd.DataFrame(columns=["number"])).to_csv(path, index=False)
         written.append(path)
     return written
+
+
+# ====================================================================================================== quick-count
+@dataclass(frozen=True)
+class QuickCount:
+    """First-part numbers of one preset (no outcome statistics)."""
+
+    name: str
+    candidate_instants: int
+    candidate_setups: int
+    trades: int
+    trades_per_week: float
+    scan_group: int
+
+
+@dataclass
+class QuickCountResult:
+    """What ``quick-count`` prints."""
+
+    text: str
+    counts: dict[str, QuickCount]
+    weeks: float
+
+
+def _scan_first_job(args: tuple[Config, pd.DataFrame, Optional[NewsCalendar], pd.Timestamp]) -> CandidateSet:
+    cfg, m1, news, end = args
+    return collect_candidates(cfg, m1, news, end=end)
+
+
+def quick_count(
+    cfg: Config,
+    m1: pd.DataFrame,
+    news: Optional[NewsCalendar] = None,
+    names: Sequence[str] = (STRICT,),
+    *,
+    notes: Sequence[str] = (),
+    jobs: int = 1,
+    progress: Optional[Callable[[str], None]] = None,
+) -> QuickCountResult:
+    """Candidates, trades and trades per week of each preset on the FIRST part of the split only.
+
+    Only the first ``study.split.first_fraction`` of the span (up to the study's Israel-midnight boundary) is scanned, so
+    it is faster than the study and the hold-out is never touched.  Trades come from the same simulator as the study
+    ('both windows' run, shared risk counters, net costs); no win rate, R or drawdown is computed.  Presets whose
+    checks 1-6 and 10 are identical share one scan.
+
+    Args:
+        cfg: base configuration (``strict`` = this, untouched).
+        m1: validated M1 candle frame.
+        news: news calendar.
+        names: presets to count.
+        notes: lines for the top of the report.
+        jobs: scans to run in parallel processes.
+        progress: callback with a status line.
+    """
+    say = progress or (lambda _msg: None)
+    chosen = list(names)
+    configs = {name: apply_preset(cfg, name) for name in chosen}
+    groups = group_presets(configs)
+    boundary = split_boundary(m1, cfg)
+    end = boundary - pd.Timedelta(nanoseconds=1)
+    weeks = (boundary - m1.index[0]) / pd.Timedelta(days=7)
+    israel = get_zoneinfo(cfg.session.timezone)
+    minimum = cfg.backtest.min_trades_for_confidence
+    margin = cfg.study.costs.spread_safety_margin_pips * cfg.instrument.pip_size
+
+    scan_cfgs = [_scan_config([configs[n] for n in group]) for group in groups]
+    say(f"{len(groups)} candidate scan(s) of the first part: " + " | ".join(", ".join(g) for g in groups))
+    if jobs > 1 and len(groups) > 1:
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            scans = list(pool.map(_scan_first_job, [(c, m1, news, end) for c in scan_cfgs]))
+    else:
+        scans = []
+        for number, scan_cfg in enumerate(scan_cfgs, start=1):
+            say(f"scanning {number}/{len(groups)} ...")
+            scans.append(collect_candidates(scan_cfg, m1, news, end=end))
+
+    base = MarketArrays.from_frame(m1, cfg)
+    arrays = dataclasses.replace(base, spread=base.spread + margin)
+    counts: dict[str, QuickCount] = {}
+    for number, group in enumerate(groups):
+        for name in group:
+            say(f"counting trades for preset '{name}'")
+            variant = _scope_config(
+                configs[name], scopes_for(configs[name])[-1], commission=configs[name].backtest.commission_usd_per_lot, stop_rule=True
+            )
+            result = run_variant(variant, scans[number], arrays, label=f"quick/{name}")
+            candidates = scans[number].candidates
+            engulfs = {c.engulf_index for c in candidates}
+            counts[name] = QuickCount(
+                name, len(candidates), len(engulfs), len(result.trades), len(result.trades) / weeks, number + 1
+            )
+
+    lines: list[str] = list(notes)
+    lines.append(
+        f"QUICK COUNT {cfg.instrument.symbol}: FIRST {cfg.study.split.first_fraction * 100:.0f}% only - "
+        f"{m1.index[0].tz_convert(israel):%Y-%m-%d} .. {(boundary - pd.Timedelta(days=1)).tz_convert(israel):%Y-%m-%d} (Israel), "
+        f"{weeks:.1f} weeks; the hold-out is not scanned and not printed"
+    )
+    rows = [
+        ("Candidates (decision instants, checks 1-6 and 10 pass)", [f"{counts[n].candidate_instants}" for n in chosen]),
+        ("Candidates: distinct engulfing candles", [f"{counts[n].candidate_setups}" for n in chosen]),
+        ("Trades (both windows, shared risk counters, net costs)", [f"{counts[n].trades}{'*' if counts[n].trades < minimum else ''}" for n in chosen]),
+        ("Trades per week", [f"{counts[n].trades_per_week:.2f}" for n in chosen]),
+        ("Candidate scan group", [str(counts[n].scan_group) for n in chosen]),
+    ]
+    lines += [""] + _render_grid(chosen, rows)
+    lines += [
+        f"* = fewer than {minimum} trades: too few to conclude anything about win rate or R; the trade count itself is only a rough frequency.",
+        "Candidates are counted BEFORE checks 7-9 (SL limit, R:R, spread / window), the one-position rule and the risk manager.",
+        "Trades per week = trades / weeks of the first part (calendar weeks, including weekends).",
+        "R:R below 1.0 (or a target at 1.0R) needs a win rate above 50% to break even, and more once the spread and commission are paid.",
+        "No outcome statistic (win rate, R, drawdown) is computed here; use `study` / `compare-presets` for that.",
+    ]
+    return QuickCountResult("\n".join(lines), counts, weeks)

@@ -49,8 +49,9 @@ python -m gbpjpy_bot replay-at "2024-01-16 11:19" [--tz UTC] [--direction long|s
 python -m gbpjpy_bot compare-examples [--details]
 python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start ..] [--end ..]
 python -m gbpjpy_bot study [--csv file] [--check-data-only] [--accept-data-warnings] [--no-write]
-python -m gbpjpy_bot funnel [--csv file] [--period full|first|last] [--accept-data-warnings] [--no-write]
-python -m gbpjpy_bot presets
+python -m gbpjpy_bot funnel [--csv file] [--period full|first|last] [--presets A B|main|all] [--accept-data-warnings] [--no-write]
+python -m gbpjpy_bot quick-count [--presets A B|main|all] [--period first] [--jobs N] [--csv file]
+python -m gbpjpy_bot presets [--all]
 python -m gbpjpy_bot compare-presets [--only ...] [--jobs N]
 python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
 python -m gbpjpy_bot check-config [--offline]
@@ -139,9 +140,11 @@ candidates and trades are identical (tested).
 ## Presets (`strict` / `medium` / `loose` / `demo_lab`)
 
 ```bash
-python -m gbpjpy_bot presets                       # exactly what each preset changes against strict
-python -m gbpjpy_bot funnel --period first         # funnel on the first 70% only (decide what to relax WITHOUT touching the hold-out)
-python -m gbpjpy_bot compare-presets [--only strict loose] [--jobs 3]   # study for all presets, one side-by-side table
+python -m gbpjpy_bot presets [--all]               # exactly what each preset changes against strict (--all: + single-relaxation experiments)
+python -m gbpjpy_bot quick-count --presets main    # candidates / trades / trades per week, FIRST 70% only, fast
+python -m gbpjpy_bot funnel --presets main         # instants / setups reaching each step, per preset (first 70% by default)
+python -m gbpjpy_bot funnel --period first         # one funnel on the first 70% only (decide what to relax WITHOUT touching the hold-out)
+python -m gbpjpy_bot compare-presets [--only strict loose] [--jobs 3]   # FULL study per preset (prints the last 30% too!)
 python -m gbpjpy_bot --preset demo_lab paper       # any command can run under a preset
 ```
 
@@ -149,14 +152,59 @@ Presets live in `config.yaml` (`presets:`) as `section.key: value` overrides. `s
 overrides). Only strategy filters and risk numbers can be overridden (`presets.PRESET_ALLOWED_SECTIONS`); a preset cannot
 touch the broker, the session windows or `checklist.required_passes`, and config validation fails if one tries.
 **The DEMO guard is not configuration**: the broker layer refuses every order on a non-demo account under every preset
-(tested for all four presets, connect time and before each order).
+(tested for all presets, connect time and before each order).
 
-The medium / loose / demo_lab values are **provisional**: they were fixed from the rule structure before any result on
-your data was seen. Revise them only from `funnel --period first`. `compare-presets` runs the study per preset with the
-same data and the same 70/30 split (presets with identical checks 1-6 and 10 share one candidate scan), prints trades per
-window and per week, win rate, net average R, total R, max drawdown, losing streak, the first-70% and last-30% results and
-the worst day / week in R and in % of the starting balance, and says plainly when a preset is better on the first 70% but
-worse on the last 30%. Output: `journal/study/presets/`.
+### The relaxations, one rule at a time (in the order of what the strict funnel cut most)
+
+| step cut | parameter (strict value) | relaxed by |
+|---|---|---|
+| 4 "zone already worked off" | `psy_zones.worked_off.max_prior_touches` (0) | 1, 2: a zone touched and rejected before may be used again (same Israel day) |
+| 5 M5 confirmation | `m5_confirmation.max_bars_after_pullback` (12), `m1_trigger.valid_candles` (5) | more M5 bars after the pullback extreme; the engulfing trigger stays valid longer, so the M5 candle has time to close |
+| take profit | `take_profit.mode` (`next_zone_edge`), `take_profit.fixed_r` (1.0) | `next_zone_far` = the zone after the nearest one; `fixed_r` = `fixed_r` x the stop distance |
+| 7 / 8 | `stop_loss.max_distance_pips` (20), `take_profit.min_rr` (1.2) | 25-30 pips, R:R 1.0 |
+
+Things to know:
+
+* `valid_candles` also keeps the stop order alive longer and multiplies the decision instants per engulfing candle (so the
+  funnel's "instants" grow while "setups" stay comparable - read the setups column).
+* **SL and R:R alone unlock few trades**: both filters reject the same setups (a far stop and a near target), and with a
+  `fixed_r` target the R:R check always passes, so the SL limit becomes the only gate. Hence the combined `cd_*` presets.
+* `min_rr` must be <= `fixed_r` with the `fixed_r` mode, or check 8 rejects every setup (tested for all presets).
+* **R:R below 1.0 needs a win rate above 50% to break even, and more once spread and commission are paid** (break-even win
+  rate = 1 / (1 + R:R) before costs; a 1.0R target needs more than 50%).
+* `max_bars_after_pullback` cannot fix "no closed M5 candle after the pullback extreme yet": that is a timing matter, which
+  is why `valid_candles` is part of the (b) relaxation. `m5_confirmation.impulse_lookback_bars` and
+  `psy_zones.max_distance_to_zone_pips` are deliberately NOT in any preset: a larger value changes WHICH impulse or zone the
+  setup is built on, so it can lose setups.
+
+Presets marked `ladder: true` (`a_retouch_1`, `a_retouch_2`, `b_bars_24`, `b_trigger_10`, `c_fixed_r_1_0`, `c_fixed_r_1_5`,
+`c_next_zone_far`, `d_sl30_rr1`, `cd_fixed_r_1_0_sl30`, `cd_fixed_r_1_5_sl30`) change one thing against strict, to read the
+effect of each relaxation alone. They are not run by default; ask for them with `--presets a_retouch_1 c_next_zone_far` or
+`--presets all`.
+
+### `quick-count`
+
+Candidates (decision instants and distinct engulfing candles passing checks 1-6 and 10), trades and trades per week for
+each preset, **on the first 70% only** (`study.split.first_fraction`, split at an Israel midnight). Only that part of the
+data is scanned, so it is much faster than `study`; the last 30% is neither scanned nor printed (there is no
+`--period last`). Trades come from the study's simulator (both windows, shared risk counters, net costs) and equal the study's
+first-part trades (tested). No win rate / R / drawdown is computed. Fewer than `backtest.min_trades_for_confidence` (30)
+trades are flagged `*`: too few to conclude anything. Presets with identical checks 1-6 and 10 share a scan; `--jobs N` runs
+the scans in parallel.
+
+### `funnel --presets`
+
+One funnel per preset (`funnel_report_<preset>.txt`, `funnel_steps_<preset>.csv`) plus a grid: for every step of stage 1 and
+stage 2, "decision instants / distinct engulfing candles" that reach it, per preset, to see the effect of each relaxation.
+`funnel_steps.csv` and the single-preset report have a "Setups in" column as well. Written to
+`journal/study/funnel_presets/`. Default period is `first`.
+
+The medium / loose / demo_lab values are **provisional**: they were fixed from the first-70% funnel before any preset result
+was seen. Revise them only from first-70% numbers. `compare-presets` runs the study per preset with the same data and the
+same 70/30 split (presets with identical checks 1-6 and 10 share one candidate scan), prints trades per window and per
+week, win rate, net average R, total R, max drawdown, losing streak, the first-70% and last-30% results and the worst day /
+week in R and in % of the starting balance, and says plainly when a preset is better on the first 70% but worse on the last
+30%. **It prints the last 30%**, so do not run it until you want to look at the hold-out. Output: `journal/study/presets/`.
 
 ## Running the engine
 

@@ -10,6 +10,8 @@ Commands (this step)::
     python -m gbpjpy_bot presets                           # exactly what medium / loose / demo_lab change vs strict
     python -m gbpjpy_bot compare-presets                   # study for all presets side by side (same 70/30 split)
     python -m gbpjpy_bot --preset demo_lab paper           # any command can run under a preset
+    python -m gbpjpy_bot quick-count --preset medium       # candidates / trades / trades per week, FIRST 70% only (fast)
+    python -m gbpjpy_bot funnel --presets main             # instants / setups reaching each step, per preset (first 70%)
     python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
     python -m gbpjpy_bot demo-live                         # live engine on an MT5 DEMO account (Windows)
@@ -90,11 +92,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     funnel = sub.add_parser("funnel", help="where do the decision instants die? per-check funnel, bug review, example rejections (no rule changed)")
     funnel.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
-    funnel.add_argument("--period", choices=("full", "first", "last"), default="full", help="first = the first 70%% only (use it to decide what to relax; keeps the hold-out untouched)")
+    funnel.add_argument("--period", choices=("full", "first", "last"), default=None, help="default: full ('first' with --presets); first = the first 70%% only (use it to decide what to relax; keeps the hold-out untouched)")
+    funnel.add_argument("--presets", "--preset", nargs="+", default=None, metavar="PRESET", dest="presets",
+                        help="funnel for several presets side by side (instants / setups per step); names, or 'main' (the four main presets) / 'all'. "
+                             "Writes funnel_report_<preset>.txt per preset; default period becomes 'first'")
     funnel.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
     funnel.add_argument("--no-write", action="store_true", help="do not write funnel_report.txt / funnel_steps.csv / funnel_candidates.csv")
 
-    sub.add_parser("presets", help="print exactly what each preset changes against strict")
+    presets_cmd = sub.add_parser("presets", help="print exactly what each preset changes against strict")
+    presets_cmd.add_argument("--all", action="store_true", help="also print the single-relaxation experiment presets")
+
+    quick = sub.add_parser("quick-count", help="candidates, trades and trades per week on the FIRST 70%% only (fast; no study, hold-out untouched)")
+    quick.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    quick.add_argument("--presets", "--preset", nargs="+", default=None, metavar="PRESET", dest="presets",
+                       help="presets to count: names, or 'main' (the four main presets) / 'all' (default: the global --preset, strict)")
+    quick.add_argument("--period", choices=("first",), default="first", help="only 'first' exists: the last 30%% is never scanned here")
+    quick.add_argument("--jobs", type=int, default=1, help="candidate scans to run in parallel processes (default 1)")
+    quick.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
 
     cmp_presets = sub.add_parser("compare-presets", help="study for several presets side by side (same data, same 70/30 split)")
     cmp_presets.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
@@ -241,7 +255,7 @@ def _cmd_study(cfg: Config, args: argparse.Namespace) -> int:
 def _cmd_presets(cfg: Config, args: argparse.Namespace) -> int:
     from gbpjpy_bot.presets import render_preset_diff
 
-    print(render_preset_diff(cfg))
+    print(render_preset_diff(cfg, ladder=args.all))
     return EXIT_OK
 
 
@@ -268,9 +282,73 @@ def _cmd_compare_presets(cfg: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _expand_presets(cfg: Config, names: Sequence[str]) -> list[str]:
+    """Expand the words ``main`` / ``all``, check the names, drop repeats (order kept)."""
+    from gbpjpy_bot.presets import preset_names
+
+    out: list[str] = []
+    for name in names:
+        if name == "main":
+            out += preset_names(cfg)
+        elif name == "all":
+            out += preset_names(cfg, ladder=True)
+        elif name in cfg.presets:
+            out.append(name)
+        else:
+            raise ValueError(f"unknown preset '{name}'; available: {', '.join(preset_names(cfg, ladder=True))} (or 'main' / 'all')")
+    return list(dict.fromkeys(out))
+
+
+def _cmd_quick_count(cfg: Config, args: argparse.Namespace, *, active: str) -> int:
+    from gbpjpy_bot.backtest.presets_study import quick_count
+
+    names = _expand_presets(cfg, args.presets) if args.presets else [active]
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+    news = load_news(cfg.resolve_path(cfg.news_blackout.file), cfg.news_blackout)
+
+    def say(message: str) -> None:
+        print(f"  {message}", file=sys.stderr)
+
+    print("\nQuick count on the first part of the split (candidate scan of that part only) ...", file=sys.stderr)
+    result = quick_count(cfg, m1, news, names, notes=notes, jobs=args.jobs, progress=say)
+    print()
+    print(result.text)
+    return EXIT_OK
+
+
+def _cmd_funnel_presets(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.funnel import run_funnel_presets, write_preset_funnel_outputs
+
+    names = _expand_presets(cfg, args.presets)
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+    news = load_news(cfg.resolve_path(cfg.news_blackout.file), cfg.news_blackout)
+    period = args.period or "first"
+
+    def progress(name: str, done: int, total: int) -> None:
+        print(f"  [{name}] scanned {done}/{total} engulfing candles ...", file=sys.stderr)
+
+    print(f"\nRunning the funnel for {len(names)} preset(s), one full scan each (several minutes per preset on a long file) ...", file=sys.stderr)
+    result = run_funnel_presets(cfg, names, m1, news, notes=notes, progress=progress, period=period)
+    print()
+    print(result.text)
+    if not args.no_write:
+        out_dir = cfg.resolve_path(cfg.study.output_dir) / "funnel_presets"
+        written = write_preset_funnel_outputs(out_dir, result)
+        print(f"\nWrote {len(written)} file(s) to {out_dir}")
+    return EXIT_OK
+
+
 def _cmd_funnel(cfg: Config, args: argparse.Namespace) -> int:
     from gbpjpy_bot.backtest.funnel import run_funnel, write_funnel_outputs
 
+    if args.presets:
+        return _cmd_funnel_presets(cfg, args)
     loaded = _load_export(cfg, args)
     if isinstance(loaded, int):
         return loaded
@@ -281,7 +359,7 @@ def _cmd_funnel(cfg: Config, args: argparse.Namespace) -> int:
         print(f"  scanned {done}/{total} engulfing candles ...", file=sys.stderr)
 
     print("\nRunning the funnel report (same scan as the study, every instant is analysed; several minutes on a long file) ...", file=sys.stderr)
-    result = run_funnel(cfg, m1, news, notes=notes, progress=progress, period=args.period)
+    result = run_funnel(cfg, m1, news, notes=notes, progress=progress, period=args.period or "full")
     print()
     print(result.render())
     if not args.no_write:
@@ -386,7 +464,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
-        if args.command in ("presets", "compare-presets"):
+        if args.command in ("presets", "compare-presets") or getattr(args, "presets", None):
             if args.preset != "strict":
                 print("note: --preset is ignored by this command (it always starts from strict)", file=sys.stderr)
         elif args.preset != "strict":
@@ -413,6 +491,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_study(cfg, args)
         if args.command == "funnel":
             return _cmd_funnel(cfg, args)
+        if args.command == "quick-count":
+            return _cmd_quick_count(cfg, args, active=args.preset)
         if args.command == "paper":
             return _cmd_paper(cfg, args)
         if args.command == "demo-live":

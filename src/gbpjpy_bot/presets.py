@@ -52,9 +52,9 @@ def validate_presets(cfg: Config) -> None:
         raise ValueError("invalid presets in config.yaml:\n  " + "\n  ".join(problems))
 
 
-def preset_names(cfg: Config) -> list[str]:
-    """Names in config order, ``strict`` first."""
-    return [STRICT] + [n for n in cfg.presets if n != STRICT]
+def preset_names(cfg: Config, *, ladder: bool = False) -> list[str]:
+    """Names in config order, ``strict`` first; the single-relaxation ``ladder`` presets only when asked for."""
+    return [STRICT] + [n for n, p in cfg.presets.items() if n != STRICT and (ladder or not p.ladder)]
 
 
 def apply_preset(cfg: Config, name: str) -> Config:
@@ -87,9 +87,9 @@ def preset_diff(base: Config, other: Config) -> list[tuple[str, Any, Any]]:
     return [(key, a.get(key), b.get(key)) for key in sorted(set(a) | set(b)) if a.get(key) != b.get(key)]
 
 
-def render_preset_diff(cfg: Config, names: Sequence[str] = ()) -> str:
-    """Text table of what each preset changes against ``strict``."""
-    chosen = list(names) or preset_names(cfg)
+def render_preset_diff(cfg: Config, names: Sequence[str] = (), *, ladder: bool = False) -> str:
+    """Text table of what each preset changes against ``strict`` (default: the four main presets; ``ladder`` adds the experiments)."""
+    chosen = list(names) or preset_names(cfg, ladder=ladder)
     lines = ["PRESETS - every setting that differs from 'strict' (computed from the resulting configs, not from the list of overrides)"]
     for name in chosen:
         diff = preset_diff(cfg, apply_preset(cfg, name))
@@ -102,6 +102,9 @@ def render_preset_diff(cfg: Config, names: Sequence[str] = ()) -> str:
         lines.append(f"  {'setting'.ljust(width)}  {'strict':>10}  {name:>10}")
         for key, old, new in diff:
             lines.append(f"  {key.ljust(width)}  {old!s:>10}  {new!s:>10}")
+    hidden = [n for n in preset_names(cfg, ladder=True) if n not in chosen]
+    if hidden:
+        lines += ["", "(single-relaxation experiments not shown: " + ", ".join(hidden) + "; `presets --all` prints them)"]
     lines.append("")
     lines.append(
         "The DEMO guard is not a setting: the broker layer refuses every order on a non-demo account under any preset."

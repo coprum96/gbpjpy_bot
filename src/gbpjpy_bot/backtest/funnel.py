@@ -111,10 +111,16 @@ class StepTally:
     key: str
     label: str
     entered: int = 0
+    setup_ids: set[int] = field(default_factory=set, repr=False)
     rejected: int = 0
     fails_any: int = 0
     sole: int = 0
     reasons: Counter = field(default_factory=Counter)
+
+    @property
+    def setups_in(self) -> int:
+        """Distinct engulfing candles with at least one decision instant entering the step."""
+        return len(self.setup_ids)
 
 
 # ====================================================================================================== stage 1
@@ -196,6 +202,7 @@ class InstantFunnel:
                         tally.sole += 1
                 if alive:
                     tally.entered += 1
+                    tally.setup_ids.add(record.engulf_index)
                     if reason is not None:
                         tally.rejected += 1
                         tally.reasons[normalize_reason(reason, self.max_chars)] += 1
@@ -307,9 +314,15 @@ def build_decision_table(
             busy_would_pass += 1
     ordered: list[StepTally] = []
     remaining = len(chosen)
-    for key, _ in STAGE2_STEPS:
+    order = [key for key, _ in STAGE2_STEPS]
+    reach: list[int] = []  # for every event: how many steps it entered
+    for event in chosen:
+        key, _reason = classify_event(event, cfg)
+        reach.append(order.index(key) + 1 if key in order else len(order))
+    for position, (key, _) in enumerate(STAGE2_STEPS):
         tally = steps[key]
         tally.entered = remaining
+        tally.setup_ids = {e.candidate.engulf_index for e, r in zip(chosen, reach) if r > position}
         remaining -= tally.rejected
         ordered.append(tally)
     return DecisionTable(
@@ -347,13 +360,20 @@ def _pct(count: int, total: int) -> str:
     return f"{count / total * 100:.0f}%" if total else "-"
 
 
-def _render_steps(steps: Sequence[StepTally], top: int, *, first_entered: Optional[int] = None) -> list[str]:
-    headers = ["Step", "Entered", "Rejected", "Left", "Fails alone*", "Only this**"]
+def _render_steps(steps: Sequence[StepTally], top: int) -> list[str]:
+    headers = ["Step", "Instants in", "Setups in", "Rejected", "Left", "Fails alone*", "Only this**"]
     rows: list[list[str]] = []
     for tally in steps:
-        entered = tally.entered
         rows.append(
-            [tally.label, str(entered), str(tally.rejected), str(entered - tally.rejected), str(tally.fails_any), str(tally.sole)]
+            [
+                tally.label,
+                str(tally.entered),
+                str(tally.setups_in),
+                str(tally.rejected),
+                str(tally.entered - tally.rejected),
+                str(tally.fails_any),
+                str(tally.sole),
+            ]
         )
     widths = [max(len(r[c]) for r in [headers] + rows) for c in range(len(headers))]
 
@@ -736,6 +756,7 @@ def run_funnel(
     outside = stage1.instants[OUTSIDE_WINDOWS]
     lines += ["", f"(decision instants outside both windows: {outside} - they are part of OVERALL only)"]
     lines += [
+        "Instants in / Setups in: decision instants / distinct engulfing candles that reach the step (one candle gives up to valid_candles instants).",
         "* Fails alone: instants that fail this step even if they were already rejected earlier (each step judged on its own).",
         "** Only this: instants where this was the single failing step of stage 1.",
         "The funnel order is a convention: the set that survives all steps does not depend on it.",
@@ -859,6 +880,7 @@ def _step_rows(stage1: InstantFunnel, tables: dict[str, DecisionTable]) -> list[
                     "population": pop,
                     "step": tally.label.strip(),
                     "entered": tally.entered,
+                    "setups_in": tally.setups_in,
                     "rejected": tally.rejected,
                     "left": tally.entered - tally.rejected,
                     "fails_alone": tally.fails_any,
@@ -874,6 +896,7 @@ def _step_rows(stage1: InstantFunnel, tables: dict[str, DecisionTable]) -> list[
                     "population": pop,
                     "step": tally.label.strip(),
                     "entered": tally.entered,
+                    "setups_in": tally.setups_in,
                     "rejected": tally.rejected,
                     "left": tally.entered - tally.rejected,
                     "fails_alone": tally.fails_any,
@@ -882,6 +905,103 @@ def _step_rows(stage1: InstantFunnel, tables: dict[str, DecisionTable]) -> list[
                 }
             )
     return rows
+
+
+@dataclass
+class PresetFunnelResult:
+    """``funnel --presets``: one :class:`FunnelResult` per preset and the grid that compares them."""
+
+    text: str
+    results: dict[str, FunnelResult]
+    grid_rows: list[dict[str, object]]
+
+
+def _grid(columns: Sequence[str], rows: Sequence[tuple[str, Sequence[str]]]) -> list[str]:
+    header = [""] + list(columns)
+    cells = [[label] + list(values) for label, values in rows]
+    widths = [max(len(r[c]) for r in [header] + cells) for c in range(len(header))]
+
+    def line(values: list[str]) -> str:
+        return "  ".join(v.ljust(w) if i == 0 else v.rjust(w) for i, (v, w) in enumerate(zip(values, widths))).rstrip()
+
+    return [line(header), "  ".join("-" * w for w in widths)] + [line(c) for c in cells]
+
+
+def run_funnel_presets(
+    cfg: Config,
+    names: Sequence[str],
+    m1: pd.DataFrame,
+    news: Optional[NewsCalendar] = None,
+    *,
+    notes: Sequence[str] = (),
+    progress: Optional[Callable[[str, int, int], None]] = None,
+    period: str = "first",
+) -> PresetFunnelResult:
+    """Run the funnel for every preset and compare how many decision instants and distinct setups reach each step.
+
+    Args:
+        cfg: base configuration (``strict`` = this, untouched).
+        names: presets to run.
+        period: as in :func:`run_funnel` (default ``"first"``: the hold-out stays untouched).
+    """
+    from gbpjpy_bot.presets import apply_preset, render_preset_diff
+
+    results: dict[str, FunnelResult] = {}
+    for name in names:
+        preset_cfg = apply_preset(cfg, name)
+        hook = (lambda done, total, _n=name: progress(_n, done, total)) if progress else None
+        results[name] = run_funnel(preset_cfg, m1, news, notes=[*notes, f"PRESET: {name}"], progress=hook, period=period)
+
+    columns = list(names)
+    rows: list[tuple[str, list[str]]] = []
+    csv_rows: list[dict[str, object]] = []
+
+    def cell(entered: int, setups: int) -> str:
+        return f"{entered} / {setups}"
+
+    def add(stage: str, label: str, values: list[tuple[int, int]]) -> None:
+        rows.append((f"{stage} {label.strip()}", [cell(*v) for v in values]))
+        for name, (instants, setups) in zip(columns, values):
+            csv_rows.append({"stage": stage, "step": label.strip(), "preset": name, "instants": instants, "setups": setups})
+
+    for key, label in STAGE1_STEPS:
+        add("1", label, [(r.stage1.steps[ALL][key].entered, r.stage1.steps[ALL][key].setups_in) for r in results.values()])
+    add("1", "-> candidates (checks 1-6 and 10 pass)", [(r.stage1.kept[ALL], len(r.stage1.kept_setups[ALL])) for r in results.values()])
+    for position, (key, label) in enumerate(STAGE2_STEPS):
+        add("2", label, [(r.tables[ALL].steps[position].entered, r.tables[ALL].steps[position].setups_in) for r in results.values()])
+    add("2", "-> TRADES", [(r.tables[ALL].trades, r.tables[ALL].trade_setups) for r in results.values()])
+
+    lines = list(notes)
+    lines.append(f"FUNNEL PER PRESET (period: {period}; each cell = decision instants / distinct engulfing candles that ENTER the step)")
+    lines += ["", render_preset_diff(cfg, columns), ""]
+    lines += _grid(columns, rows)
+    lines += [
+        "",
+        "A cell counts what reaches the step (before its own rejection); the next row is what survived. Stage 1 covers all decision instants of any time of day;",
+        "stage 2 is the 'both windows' run with shared risk counters. m1_trigger.valid_candles multiplies the instants per engulfing candle, so compare setups",
+        "(second number) across presets rather than instants when that parameter differs.",
+    ]
+    return PresetFunnelResult("\n".join(lines), results, csv_rows)
+
+
+def write_preset_funnel_outputs(out_dir: Path, result: PresetFunnelResult) -> list[Path]:
+    """Write ``funnel_presets_grid.csv`` plus ``funnel_report_<preset>.txt`` / ``funnel_steps_<preset>.csv`` per preset."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    path = out_dir / "funnel_presets_report.txt"
+    path.write_text(result.text + "\n", encoding="utf-8")
+    written.append(path)
+    path = out_dir / "funnel_presets_grid.csv"
+    pd.DataFrame(result.grid_rows).to_csv(path, index=False)
+    written.append(path)
+    for name, res in result.results.items():
+        path = out_dir / f"funnel_report_{name}.txt"
+        path.write_text(res.text + "\n", encoding="utf-8")
+        written.append(path)
+        path = out_dir / f"funnel_steps_{name}.csv"
+        pd.DataFrame(res.step_rows).to_csv(path, index=False)
+        written.append(path)
+    return written
 
 
 def write_funnel_outputs(out_dir: Path, result: FunnelResult) -> list[Path]:
@@ -911,7 +1031,10 @@ __all__ = [
     "classify_event",
     "instant_gates",
     "normalize_reason",
+    "PresetFunnelResult",
     "pick_examples",
     "run_funnel",
+    "run_funnel_presets",
     "write_funnel_outputs",
+    "write_preset_funnel_outputs",
 ]
