@@ -476,19 +476,47 @@ def save_scan_cache(cache_dir: Path, key: str, scan_cfg: Config, candidates: Can
 
 
 def _write_m1_share(m1: pd.DataFrame, folder: Path) -> None:
-    """Write M1 columns as ``.npy`` files so workers can open them with ``mmap_mode='r'`` (shared pages)."""
+    """Write M1 columns as ``.npy`` files and the index via pickle (exact dtype / tz / name / freq).
+
+    Workers open the columns with ``mmap_mode='r'`` so the OS can share the pages; the index is small and must
+    round-trip bit-identically (rebuilding it with ``pd.to_datetime(..., utc=True)`` was not always equivalent).
+    """
     folder.mkdir(parents=True, exist_ok=True)
+    if list(m1.columns) != list(CANDLE_COLUMNS):
+        # keep a stable on-disk layout even if the caller passed extra columns
+        m1 = m1.loc[:, list(CANDLE_COLUMNS)]
     for column in CANDLE_COLUMNS:
-        np.save(folder / f"{column}.npy", m1[column].to_numpy(dtype="float64", copy=False))
-    np.save(folder / "index_ns.npy", m1.index.asi8.astype("int64", copy=False))
+        np.save(folder / f"{column}.npy", np.ascontiguousarray(m1[column].to_numpy(dtype="float64")))
+    with (folder / "index.pkl").open("wb") as handle:
+        pickle.dump(m1.index, handle, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def _load_m1_share(folder: Path) -> pd.DataFrame:
-    """Open the shared M1 view (read-only memmap of each column)."""
+    """Open the shared M1 view: pickled index + read-only memmap of each column (same contract as the parent frame)."""
+    with (folder / "index.pkl").open("rb") as handle:
+        index = pickle.load(handle)
+    if not isinstance(index, pd.DatetimeIndex) or index.tz is None:
+        raise ValueError("shared M1 index must be a tz-aware DatetimeIndex")
     data = {column: np.load(folder / f"{column}.npy", mmap_mode="r") for column in CANDLE_COLUMNS}
-    index = pd.to_datetime(np.load(folder / "index_ns.npy", mmap_mode="r"), utc=True)
-    frame = pd.DataFrame(data, index=pd.DatetimeIndex(index, name="time"))
+    frame = pd.DataFrame(data, index=index, columns=list(CANDLE_COLUMNS), copy=False)
     return frame
+
+
+def assert_m1_share_matches(parent: pd.DataFrame, loaded: pd.DataFrame) -> None:
+    """Raise ``AssertionError`` unless ``loaded`` is equivalent to ``parent`` for the scan (index + candle columns)."""
+    parent_cols = parent.loc[:, list(CANDLE_COLUMNS)]
+    if not parent_cols.index.equals(loaded.index):
+        raise AssertionError(
+            f"shared M1 index differs from parent (dtype {parent_cols.index.dtype} vs {loaded.index.dtype}, "
+            f"tz {parent_cols.index.tz} vs {loaded.index.tz}, name {parent_cols.index.name!r} vs {loaded.index.name!r})"
+        )
+    if list(loaded.columns) != list(CANDLE_COLUMNS):
+        raise AssertionError(f"shared M1 columns {list(loaded.columns)} != {list(CANDLE_COLUMNS)}")
+    for column in CANDLE_COLUMNS:
+        left = parent_cols[column].to_numpy(dtype="float64", copy=False)
+        right = loaded[column].to_numpy(dtype="float64", copy=False)
+        if left.shape != right.shape or not np.array_equal(left, right):
+            raise AssertionError(f"shared M1 column '{column}' differs from parent")
 
 
 def _init_quick_worker(share_dir: str, news: Optional[NewsCalendar]) -> None:
@@ -666,11 +694,21 @@ def quick_count(
         share_dir = Path(tmp) / "m1"
         _write_m1_share(m1, share_dir)
 
+        def _persist_scan(number: int, candidates: CandidateSet) -> Path:
+            if use_cache:
+                return save_scan_cache(cache_dir, keys[number], scan_cfgs[number], candidates)
+            path = Path(tmp) / f"scan_{number}.pkl"
+            with path.open("wb") as handle:
+                pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            return path
+
         def run_scans(indices: Sequence[int]) -> None:
             if not indices:
                 return
-            tasks = [(keys[i], scan_cfgs[i], end, ",".join(groups[i])) for i in indices]
+            # jobs=1: scan the parent frame directly (no memmap round-trip). jobs>1: workers use the shared view.
             if jobs > 1 and len(indices) > 1:
+                assert_m1_share_matches(m1, _load_m1_share(share_dir))
+                tasks = [(keys[i], scan_cfgs[i], end, ",".join(groups[i])) for i in indices]
                 with ProcessPoolExecutor(
                     max_workers=min(jobs, len(indices)),
                     initializer=_init_quick_worker,
@@ -678,13 +716,7 @@ def quick_count(
                 ) as pool:
                     for key, candidates, elapsed in pool.map(_scan_task, tasks):
                         number = keys.index(key)
-                        if use_cache:
-                            path = save_scan_cache(cache_dir, key, scan_cfgs[number], candidates)
-                        else:
-                            # still persist to the temp share so preset workers can load by path
-                            path = Path(tmp) / f"scan_{number}.pkl"
-                            with path.open("wb") as handle:
-                                pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                        path = _persist_scan(number, candidates)
                         scans[number] = candidates
                         scan_paths[number] = path
                         tick(
@@ -692,15 +724,11 @@ def quick_count(
                             f"{len(candidates.candidates)} candidates, {_fmt_duration(elapsed)}"
                         )
             else:
-                _init_quick_worker(str(share_dir), news)
-                for number, task in zip(indices, tasks):
-                    key, candidates, elapsed = _scan_task(task)
-                    if use_cache:
-                        path = save_scan_cache(cache_dir, key, scan_cfgs[number], candidates)
-                    else:
-                        path = Path(tmp) / f"scan_{number}.pkl"
-                        with path.open("wb") as handle:
-                            pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                for number in indices:
+                    started = time.monotonic()
+                    candidates = collect_candidates(scan_cfgs[number], m1, news, end=end)
+                    elapsed = time.monotonic() - started
+                    path = _persist_scan(number, candidates)
                     scans[number] = candidates
                     scan_paths[number] = path
                     tick(
@@ -778,6 +806,7 @@ def quick_count(
         for batch_number, batch in enumerate(batches, start=1):
             say(f"batch {batch_number}/{len(batches)}: {', '.join(batch)}")
             if jobs > 1 and len(batch) > 1:
+                assert_m1_share_matches(m1, _load_m1_share(share_dir))
                 count_batch_parallel(batch)
             else:
                 for name in batch:

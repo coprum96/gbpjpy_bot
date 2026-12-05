@@ -11,10 +11,13 @@ from gbpjpy_bot.backtest.funnel import ALL, STAGE1_STEPS, STAGE2_STEPS, run_funn
 from gbpjpy_bot.backtest.presets_study import (
     group_presets,
     hold_out_verdicts,
+    assert_m1_share_matches,
     quick_count,
     load_scan_cache,
     run_compare,
     scan_cache_key,
+    _load_m1_share,
+    _write_m1_share,
     scan_signature,
     worst_periods,
 )
@@ -420,6 +423,54 @@ def test_quick_count_command(tmp_path, capsys) -> None:
     out = capsys.readouterr()
     assert "batch 1/" in out.err and "ETA" in out.err
 
+
+
+
+def test_memmap_share_matches_parent_and_same_candidates(base_cfg, tmp_path) -> None:
+    """The shared M1 view must be identical to the parent frame; collect_candidates must agree."""
+    from gbpjpy_bot.backtest.engine import collect_candidates
+    from gbpjpy_bot.backtest.study import split_boundary
+
+    frame = _first_part_frame()
+    share = tmp_path / "m1"
+    _write_m1_share(frame, share)
+    loaded = _load_m1_share(share)
+    assert_m1_share_matches(frame, loaded)
+    end = split_boundary(frame, base_cfg) - pd.Timedelta(nanoseconds=1)
+    parent = collect_candidates(base_cfg, frame, end=end)
+    shared = collect_candidates(base_cfg, loaded, end=end)
+    assert [(c.as_of, c.engulf_index, c.age) for c in parent.candidates] == [
+        (c.as_of, c.engulf_index, c.age) for c in shared.candidates
+    ]
+    assert parent.engulfing_instants == shared.engulfing_instants
+    assert parent.evaluated == shared.evaluated
+
+
+def test_strict_quick_count_on_real_first_part_if_present(base_cfg, tmp_path) -> None:
+    """On the real MT5 export, strict must still find the known first-70% counts (209 candidates, 2 trades)."""
+    real = PROJECT_ROOT / "data" / "GBPJPY_M1.csv"
+    if not real.is_file():
+        pytest.skip("real M1 export not present")
+    from gbpjpy_bot.data.mt5_export import load_mt5_export
+    from gbpjpy_bot.strategy.news import load_news
+
+    frame, report = load_mt5_export(real, base_cfg)
+    assert not report.hard_problems, report.hard_problems
+    news = load_news(base_cfg.resolve_path(base_cfg.news_blackout.file), base_cfg.news_blackout)
+    for jobs in (1, 2):
+        result = quick_count(
+            base_cfg,
+            frame,
+            news,
+            ["strict"],
+            jobs=jobs,
+            batch_size=1,
+            use_cache=False,
+            cache_dir=tmp_path / f"cache_j{jobs}",
+            results_dir=None,
+        )
+        assert result.counts["strict"].candidate_instants == 209, (jobs, result.counts["strict"])
+        assert result.counts["strict"].trades == 2, (jobs, result.counts["strict"])
 
 
 def test_quick_count_with_and_without_cache_are_identical(base_cfg, tmp_path) -> None:
