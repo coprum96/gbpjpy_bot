@@ -50,7 +50,7 @@ python -m gbpjpy_bot compare-examples [--details]
 python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start ..] [--end ..]
 python -m gbpjpy_bot study [--csv file] [--check-data-only] [--accept-data-warnings] [--no-write]
 python -m gbpjpy_bot funnel [--csv file] [--period full|first|last] [--presets A B|main|all] [--accept-data-warnings] [--no-write]
-python -m gbpjpy_bot quick-count [--presets A B|main|all] [--period first] [--jobs N] [--csv file]
+python -m gbpjpy_bot quick-count [--presets A B|main|all] [--period first] [--jobs N] [--batch-size 3] [--no-cache] [--csv file]
 python -m gbpjpy_bot presets [--all]
 python -m gbpjpy_bot compare-presets [--only ...] [--jobs N]
 python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
@@ -141,7 +141,7 @@ candidates and trades are identical (tested).
 
 ```bash
 python -m gbpjpy_bot presets [--all]               # exactly what each preset changes against strict (--all: + single-relaxation experiments)
-python -m gbpjpy_bot quick-count --presets main    # candidates / trades / trades per week, FIRST 70% only, fast
+python -m gbpjpy_bot quick-count --presets main [--jobs N] [--batch-size 3]   # FIRST 70% only; progress, scan cache, batch CSV
 python -m gbpjpy_bot funnel --presets main         # instants / setups reaching each step, per preset (first 70% by default)
 python -m gbpjpy_bot funnel --period first         # one funnel on the first 70% only (decide what to relax WITHOUT touching the hold-out)
 python -m gbpjpy_bot compare-presets [--only strict loose] [--jobs 3]   # FULL study per preset (prints the last 30% too!)
@@ -189,8 +189,10 @@ each preset, **on the first 70% only** (`study.split.first_fraction`, split at a
 data is scanned, so it is much faster than `study`; the last 30% is neither scanned nor printed (there is no
 `--period last`). Trades come from the study's simulator (both windows, shared risk counters, net costs) and equal the study's
 first-part trades (tested). No win rate / R / drawdown is computed. Fewer than `backtest.min_trades_for_confidence` (30)
-trades are flagged `*`: too few to conclude anything. Presets with identical checks 1-6 and 10 share a scan; `--jobs N` runs
-the scans in parallel.
+trades are flagged `*`: too few to conclude anything. Presets with identical checks 1-6 and 10 share a scan (and the same
+on-disk entry under `cache/quick_count/`). `--jobs N` spreads scan misses and presets inside a batch across processes (M1 is
+shared via memmap, one view per worker); `--batch-size` (default 3) prints and writes each batch right away to
+`results/quick_count_YYYYMMDD.csv`; `--no-cache` forces a fresh scan.
 
 ### `funnel --presets`
 

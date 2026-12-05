@@ -12,7 +12,9 @@ from gbpjpy_bot.backtest.presets_study import (
     group_presets,
     hold_out_verdicts,
     quick_count,
+    load_scan_cache,
     run_compare,
+    scan_cache_key,
     scan_signature,
     worst_periods,
 )
@@ -412,7 +414,39 @@ def test_quick_count_command(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit):
         main([*cfg_arg, "quick-count", "--period", "last"])  # the last 30% cannot be requested here
     assert main([*cfg_arg, "quick-count", "--accept-data-warnings", "--presets", "nope"]) == 2
-    assert not (tmp_path / "journal" / "study").exists()  # nothing written, no hold-out output
+    assert not (tmp_path / "journal" / "study").exists()  # no study/hold-out output
+    assert (tmp_path / "results").is_dir()  # batch CSV lands under results/
+    assert main([*cfg_arg, "quick-count", "--accept-data-warnings", "--presets", "strict", "medium", "--batch-size", "1", "--jobs", "1"]) == 0
+    out = capsys.readouterr()
+    assert "batch 1/" in out.err and "ETA" in out.err
+
+
+
+def test_quick_count_with_and_without_cache_are_identical(base_cfg, tmp_path) -> None:
+    """Same first-70% numbers whether the scan is computed fresh or loaded from the on-disk cache."""
+    frame = _first_part_frame()
+    cache = tmp_path / "cache"
+    names = ["strict", "d_sl30_rr1", "medium"]  # d_sl30_rr1 shares the strict scan (checks 7-9 only)
+    fresh = quick_count(base_cfg, frame, None, names, use_cache=False, cache_dir=cache, results_dir=None, jobs=1, batch_size=2)
+    # populate the cache on a second run
+    filled = quick_count(base_cfg, frame, None, names, use_cache=True, cache_dir=cache, results_dir=tmp_path / "results", jobs=1, batch_size=2)
+    assert list(cache.glob("*.pkl")), "scan cache should have written at least one .pkl"
+    lines: list[str] = []
+    cached = quick_count(
+        base_cfg, frame, None, names, use_cache=True, cache_dir=cache, results_dir=None, jobs=1, batch_size=3, progress=lines.append
+    )
+    assert any("from cache" in line for line in lines)
+    for name in names:
+        assert (fresh.counts[name].candidate_instants, fresh.counts[name].candidate_setups, fresh.counts[name].trades) == (
+            cached.counts[name].candidate_instants,
+            cached.counts[name].candidate_setups,
+            cached.counts[name].trades,
+        )
+        assert filled.counts[name].trades == fresh.counts[name].trades
+    # presets that only change SL / R:R share one cache entry
+    assert fresh.counts["strict"].scan_group == fresh.counts["d_sl30_rr1"].scan_group
+    assert len({p.stem for p in cache.glob("*.pkl")}) == 2  # strict group + medium group
+    assert (tmp_path / "results" / f"quick_count_{__import__('datetime').date.today():%Y%m%d}.csv").is_file()
 
 
 # ================================================================================ funnel per preset
@@ -450,3 +484,15 @@ def test_funnel_presets_grid_shows_instants_and_setups_reaching_each_step(base_c
         assert rows[(label.strip(), "d_sl30_rr1")] == rows[(label.strip(), "strict")]
     written = write_preset_funnel_outputs(tmp_path, result)
     assert {p.name for p in written} >= {"funnel_presets_grid.csv", "funnel_report_strict.txt", "funnel_steps_d_sl30_rr1.csv"}
+
+
+def test_quick_count_jobs_matches_single_process(base_cfg, tmp_path) -> None:
+    frame = _first_part_frame()
+    names = ["strict", "medium", "loose", "d_sl30_rr1"]
+    one = quick_count(base_cfg, frame, None, names, jobs=1, batch_size=2, use_cache=False, cache_dir=tmp_path / "c1", results_dir=None)
+    many = quick_count(base_cfg, frame, None, names, jobs=2, batch_size=2, use_cache=False, cache_dir=tmp_path / "c2", results_dir=None)
+    for name in names:
+        assert (one.counts[name].candidate_instants, one.counts[name].trades) == (
+            many.counts[name].candidate_instants,
+            many.counts[name].trades,
+        )

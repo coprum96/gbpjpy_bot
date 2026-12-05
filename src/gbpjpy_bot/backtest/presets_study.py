@@ -14,14 +14,22 @@ Trade attribution, costs and the R definition are those of the study (net = SPRE
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
+import pickle
+import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+import numpy as np
 import pandas as pd
+
+from gbpjpy_bot.models import CANDLE_COLUMNS
 
 from gbpjpy_bot.backtest.engine import CandidateSet, Trade, collect_candidates, run_variant, trades_to_frame
 from gbpjpy_bot.backtest.metrics import RStats, r_stats
@@ -347,6 +355,13 @@ def write_compare_outputs(out_dir: Path, result: CompareResult) -> list[Path]:
 
 
 # ====================================================================================================== quick-count
+# Progress, on-disk scan cache, batch CSV writes and process-pool workers that share M1 via memmap
+# (one view per worker; the frame is not pickled through the task queue).
+
+_WORKER: dict[str, object] = {}
+"""Per-process state filled by :func:`_init_quick_worker` (M1 memmap + news)."""
+
+
 @dataclass(frozen=True)
 class QuickCount:
     """First-part numbers of one preset (no outcome statistics)."""
@@ -357,6 +372,8 @@ class QuickCount:
     trades: int
     trades_per_week: float
     scan_group: int
+    elapsed_s: float = 0.0
+    scan_cached: bool = False
 
 
 @dataclass
@@ -366,11 +383,182 @@ class QuickCountResult:
     text: str
     counts: dict[str, QuickCount]
     weeks: float
+    results_path: Optional[Path] = None
 
 
-def _scan_first_job(args: tuple[Config, pd.DataFrame, Optional[NewsCalendar], pd.Timestamp]) -> CandidateSet:
-    cfg, m1, news, end = args
-    return collect_candidates(cfg, m1, news, end=end)
+def _fmt_duration(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, sec = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m {sec:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _data_fingerprint(m1: pd.DataFrame, end: pd.Timestamp) -> str:
+    """Stable digest of the M1 slice that a first-part scan can see (not the hold-out end alone)."""
+    values = m1[["open", "high", "low", "close"]].to_numpy(dtype="float64", copy=False)
+    digest = hashlib.sha256()
+    digest.update(str(len(m1)).encode())
+    digest.update(str(m1.index[0].value).encode())
+    digest.update(str(m1.index[-1].value).encode())
+    digest.update(str(end.value).encode())
+    digest.update(values[0].tobytes())
+    digest.update(values[-1].tobytes())
+    digest.update(values[len(values) // 2].tobytes())
+    digest.update(float(values[:, 3].sum()).hex().encode())
+    return digest.hexdigest()[:24]
+
+
+def _news_fingerprint(news: Optional[NewsCalendar]) -> str:
+    if news is None:
+        return "none"
+    digest = hashlib.sha256()
+    digest.update((news.error or "").encode())
+    for event in news.events:
+        digest.update(f"{event.time.value}|{event.currency}|{event.impact}|{event.title}".encode())
+    return digest.hexdigest()[:16]
+
+
+def scan_cache_key(cfg: Config, m1: pd.DataFrame, end: pd.Timestamp, news: Optional[NewsCalendar]) -> str:
+    """Disk-cache key for one candidate scan (checks 1-6 and 10 + the first-part end)."""
+    raw = "|".join((scan_signature(cfg), _data_fingerprint(m1, end), _news_fingerprint(news), "first"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def _cache_paths(cache_dir: Path, key: str) -> tuple[Path, Path]:
+    return cache_dir / f"{key}.pkl", cache_dir / f"{key}.meta.json"
+
+
+def load_scan_cache(cache_dir: Path, key: str) -> Optional[CandidateSet]:
+    """Return a cached :class:`CandidateSet`, or ``None`` when missing / unreadable."""
+    path, meta_path = _cache_paths(cache_dir, key)
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as handle:
+            payload = pickle.load(handle)
+        if not isinstance(payload, CandidateSet):
+            return None
+        return payload
+    except Exception:
+        if meta_path.exists():
+            meta_path.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+        return None
+
+
+def save_scan_cache(cache_dir: Path, key: str, scan_cfg: Config, candidates: CandidateSet) -> Path:
+    """Write ``candidates`` under ``key`` and a small JSON sidecar with the scan signature."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path, meta_path = _cache_paths(cache_dir, key)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("wb") as handle:
+        pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp.replace(path)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "key": key,
+                "scan_signature": scan_signature(scan_cfg),
+                "candidates": len(candidates.candidates),
+                "engulfing_instants": candidates.engulfing_instants,
+                "evaluated": candidates.evaluated,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_m1_share(m1: pd.DataFrame, folder: Path) -> None:
+    """Write M1 columns as ``.npy`` files so workers can open them with ``mmap_mode='r'`` (shared pages)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for column in CANDLE_COLUMNS:
+        np.save(folder / f"{column}.npy", m1[column].to_numpy(dtype="float64", copy=False))
+    np.save(folder / "index_ns.npy", m1.index.asi8.astype("int64", copy=False))
+
+
+def _load_m1_share(folder: Path) -> pd.DataFrame:
+    """Open the shared M1 view (read-only memmap of each column)."""
+    data = {column: np.load(folder / f"{column}.npy", mmap_mode="r") for column in CANDLE_COLUMNS}
+    index = pd.to_datetime(np.load(folder / "index_ns.npy", mmap_mode="r"), utc=True)
+    frame = pd.DataFrame(data, index=pd.DatetimeIndex(index, name="time"))
+    return frame
+
+
+def _init_quick_worker(share_dir: str, news: Optional[NewsCalendar]) -> None:
+    """Load the shared M1 memmap once per worker process (not once per task)."""
+    _WORKER.clear()
+    _WORKER["m1"] = _load_m1_share(Path(share_dir))
+    _WORKER["news"] = news
+
+
+def _scan_task(args: tuple[str, Config, pd.Timestamp, str]) -> tuple[str, CandidateSet, float]:
+    """Compute one candidate scan in a worker; returns ``(cache_key, set, elapsed_s)``."""
+    key, scan_cfg, end, _label = args
+    started = time.monotonic()
+    m1 = _WORKER["m1"]
+    news = _WORKER["news"]
+    assert isinstance(m1, pd.DataFrame)
+    candidates = collect_candidates(scan_cfg, m1, news, end=end)  # type: ignore[arg-type]
+    return key, candidates, time.monotonic() - started
+
+
+def _preset_task(
+    args: tuple[str, Config, str, float, int, bool],
+) -> tuple[str, int, int, int, float, int, float, bool]:
+    """Count trades for one preset in a worker; candidates are loaded from the scan-cache file."""
+    name, variant, cache_path, weeks, scan_group, scan_cached = args
+    started = time.monotonic()
+    m1 = _WORKER["m1"]
+    assert isinstance(m1, pd.DataFrame)
+    with Path(cache_path).open("rb") as handle:
+        candidates = pickle.load(handle)
+    margin = variant.study.costs.spread_safety_margin_pips * variant.instrument.pip_size
+    base = MarketArrays.from_frame(m1, variant)
+    arrays = dataclasses.replace(base, spread=base.spread + margin)
+    result = run_variant(variant, candidates, arrays, label=f"quick/{name}")
+    engulfs = {c.engulf_index for c in candidates.candidates}
+    elapsed = time.monotonic() - started
+    return (
+        name,
+        len(candidates.candidates),
+        len(engulfs),
+        len(result.trades),
+        len(result.trades) / weeks,
+        scan_group,
+        elapsed,
+        scan_cached,
+    )
+
+
+def _quick_rows(counts: dict[str, QuickCount], order: Sequence[str]) -> list[dict[str, object]]:
+    return [
+        {
+            "preset": name,
+            "candidates": counts[name].candidate_instants,
+            "candidate_setups": counts[name].candidate_setups,
+            "trades": counts[name].trades,
+            "trades_per_week": round(counts[name].trades_per_week, 4),
+            "scan_group": counts[name].scan_group,
+            "elapsed_s": round(counts[name].elapsed_s, 3),
+            "scan_cached": counts[name].scan_cached,
+        }
+        for name in order
+        if name in counts
+    ]
+
+
+def write_quick_count_csv(path: Path, counts: dict[str, QuickCount], order: Sequence[str]) -> Path:
+    """Write (or overwrite) the quick-count CSV for the presets finished so far."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(_quick_rows(counts, order)).to_csv(path, index=False)
+    return path
 
 
 def quick_count(
@@ -381,6 +569,10 @@ def quick_count(
     *,
     notes: Sequence[str] = (),
     jobs: int = 1,
+    batch_size: int = 3,
+    cache_dir: Optional[Path] = None,
+    results_dir: Optional[Path] = None,
+    use_cache: bool = True,
     progress: Optional[Callable[[str], None]] = None,
 ) -> QuickCountResult:
     """Candidates, trades and trades per week of each preset on the FIRST part of the split only.
@@ -388,7 +580,7 @@ def quick_count(
     Only the first ``study.split.first_fraction`` of the span (up to the study's Israel-midnight boundary) is scanned, so
     it is faster than the study and the hold-out is never touched.  Trades come from the same simulator as the study
     ('both windows' run, shared risk counters, net costs); no win rate, R or drawdown is computed.  Presets whose
-    checks 1-6 and 10 are identical share one scan.
+    checks 1-6 and 10 are identical share one scan (and the same on-disk cache entry).
 
     Args:
         cfg: base configuration (``strict`` = this, untouched).
@@ -396,13 +588,23 @@ def quick_count(
         news: news calendar.
         names: presets to count.
         notes: lines for the top of the report.
-        jobs: scans to run in parallel processes.
-        progress: callback with a status line.
+        jobs: worker processes for scans and for presets inside a batch (1 = in this process).
+        batch_size: presets finished, printed and written to the CSV before the next batch starts.
+        cache_dir: folder for scan ``.pkl`` files (default: ``<project>/cache/quick_count``).
+        results_dir: folder for ``quick_count_YYYYMMDD.csv``; ``None`` skips the file (the CLI always passes ``<project>/results``).
+        use_cache: when false, never read or write the scan cache.
+        progress: callback with a status line (also used for per-scan / per-preset progress).
     """
     say = progress or (lambda _msg: None)
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if jobs < 1:
+        raise ValueError("jobs must be >= 1")
+
     chosen = list(names)
     configs = {name: apply_preset(cfg, name) for name in chosen}
     groups = group_presets(configs)
+    name_group = {name: number for number, group in enumerate(groups) for name in group}
     boundary = split_boundary(m1, cfg)
     end = boundary - pd.Timedelta(nanoseconds=1)
     weeks = (boundary - m1.index[0]) / pd.Timedelta(days=7)
@@ -410,32 +612,193 @@ def quick_count(
     minimum = cfg.backtest.min_trades_for_confidence
     margin = cfg.study.costs.spread_safety_margin_pips * cfg.instrument.pip_size
 
-    scan_cfgs = [_scan_config([configs[n] for n in group]) for group in groups]
-    say(f"{len(groups)} candidate scan(s) of the first part: " + " | ".join(", ".join(g) for g in groups))
-    if jobs > 1 and len(groups) > 1:
-        with ProcessPoolExecutor(max_workers=jobs) as pool:
-            scans = list(pool.map(_scan_first_job, [(c, m1, news, end) for c in scan_cfgs]))
-    else:
-        scans = []
-        for number, scan_cfg in enumerate(scan_cfgs, start=1):
-            say(f"scanning {number}/{len(groups)} ...")
-            scans.append(collect_candidates(scan_cfg, m1, news, end=end))
+    root = cfg.root
+    if cache_dir is None:
+        cache_dir = root / "cache" / "quick_count"
+    results_path = (results_dir / f"quick_count_{date.today():%Y%m%d}.csv") if results_dir is not None else None
 
-    base = MarketArrays.from_frame(m1, cfg)
-    arrays = dataclasses.replace(base, spread=base.spread + margin)
-    counts: dict[str, QuickCount] = {}
-    for number, group in enumerate(groups):
-        for name in group:
-            say(f"counting trades for preset '{name}'")
+    scan_cfgs = [_scan_config([configs[n] for n in group]) for group in groups]
+    keys = [scan_cache_key(scan_cfg, m1, end, news) for scan_cfg in scan_cfgs]
+    # One cache entry per scan signature: presets that only change checks 7-9 share it.
+    scans: dict[int, CandidateSet] = {}
+    scan_cached: dict[int, bool] = {}
+    scan_paths: dict[int, Path] = {}
+
+    to_compute: list[int] = []
+    for number, key in enumerate(keys):
+        loaded = load_scan_cache(cache_dir, key) if use_cache else None
+        if loaded is not None:
+            scans[number] = loaded
+            scan_cached[number] = True
+            scan_paths[number] = _cache_paths(cache_dir, key)[0]
+        else:
+            to_compute.append(number)
+            scan_cached[number] = False
+
+    # Progress units: every scan (cache hit or miss) + every preset.
+    total_units = len(groups) + len(chosen)
+    done_units = 0
+    started_all = time.monotonic()
+
+    def tick(message: str) -> None:
+        nonlocal done_units
+        done_units += 1
+        elapsed = time.monotonic() - started_all
+        pct = 100.0 * done_units / total_units
+        remaining = 0.0 if done_units == 0 else elapsed / done_units * (total_units - done_units)
+        say(f"[{done_units}/{total_units} {pct:5.1f}%] {message} | elapsed {_fmt_duration(elapsed)} | ETA {_fmt_duration(remaining)}")
+
+    for number in list(scans):
+        group = groups[number]
+        n_cand = len(scans[number].candidates)
+        tick(
+            f"scan {number + 1}/{len(groups)} ({', '.join(group)}): {n_cand} candidates "
+            f"(from cache, key {keys[number][:8]}…)"
+        )
+
+    say(
+        f"{len(groups)} candidate scan(s) of the first part "
+        f"({len(scans)} cache hit(s), {len(to_compute)} to compute): "
+        + " | ".join(", ".join(g) for g in groups)
+    )
+
+    with tempfile.TemporaryDirectory(prefix="gbpjpy_quick_") as tmp:
+        share_dir = Path(tmp) / "m1"
+        _write_m1_share(m1, share_dir)
+
+        def run_scans(indices: Sequence[int]) -> None:
+            if not indices:
+                return
+            tasks = [(keys[i], scan_cfgs[i], end, ",".join(groups[i])) for i in indices]
+            if jobs > 1 and len(indices) > 1:
+                with ProcessPoolExecutor(
+                    max_workers=min(jobs, len(indices)),
+                    initializer=_init_quick_worker,
+                    initargs=(str(share_dir), news),
+                ) as pool:
+                    for key, candidates, elapsed in pool.map(_scan_task, tasks):
+                        number = keys.index(key)
+                        if use_cache:
+                            path = save_scan_cache(cache_dir, key, scan_cfgs[number], candidates)
+                        else:
+                            # still persist to the temp share so preset workers can load by path
+                            path = Path(tmp) / f"scan_{number}.pkl"
+                            with path.open("wb") as handle:
+                                pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                        scans[number] = candidates
+                        scan_paths[number] = path
+                        tick(
+                            f"scan {number + 1}/{len(groups)} ({', '.join(groups[number])}): "
+                            f"{len(candidates.candidates)} candidates, {_fmt_duration(elapsed)}"
+                        )
+            else:
+                _init_quick_worker(str(share_dir), news)
+                for number, task in zip(indices, tasks):
+                    key, candidates, elapsed = _scan_task(task)
+                    if use_cache:
+                        path = save_scan_cache(cache_dir, key, scan_cfgs[number], candidates)
+                    else:
+                        path = Path(tmp) / f"scan_{number}.pkl"
+                        with path.open("wb") as handle:
+                            pickle.dump(candidates, handle, protocol=pickle.HIGHEST_PROTOCOL)
+                    scans[number] = candidates
+                    scan_paths[number] = path
+                    tick(
+                        f"scan {number + 1}/{len(groups)} ({', '.join(groups[number])}): "
+                        f"{len(candidates.candidates)} candidates, {_fmt_duration(elapsed)}"
+                    )
+
+        run_scans(to_compute)
+
+        # Ensure every group has a loadable path (cache hits already do).
+        for number, key in enumerate(keys):
+            if number not in scan_paths:
+                scan_paths[number] = _cache_paths(cache_dir, key)[0]
+            if not use_cache and number in scans and not scan_paths[number].is_file():
+                path = Path(tmp) / f"scan_{number}.pkl"
+                with path.open("wb") as handle:
+                    pickle.dump(scans[number], handle, protocol=pickle.HIGHEST_PROTOCOL)
+                scan_paths[number] = path
+
+        counts: dict[str, QuickCount] = {}
+        batches = [chosen[i : i + batch_size] for i in range(0, len(chosen), batch_size)]
+
+        def count_one(name: str) -> QuickCount:
+            number = name_group[name]
             variant = _scope_config(
-                configs[name], scopes_for(configs[name])[-1], commission=configs[name].backtest.commission_usd_per_lot, stop_rule=True
+                configs[name],
+                scopes_for(configs[name])[-1],
+                commission=configs[name].backtest.commission_usd_per_lot,
+                stop_rule=True,
             )
-            result = run_variant(variant, scans[number], arrays, label=f"quick/{name}")
-            candidates = scans[number].candidates
-            engulfs = {c.engulf_index for c in candidates}
-            counts[name] = QuickCount(
-                name, len(candidates), len(engulfs), len(result.trades), len(result.trades) / weeks, number + 1
+            started = time.monotonic()
+            candidates = scans[number]
+            base = MarketArrays.from_frame(m1, configs[name])
+            arrays = dataclasses.replace(base, spread=base.spread + margin)
+            result = run_variant(variant, candidates, arrays, label=f"quick/{name}")
+            engulfs = {c.engulf_index for c in candidates.candidates}
+            elapsed = time.monotonic() - started
+            return QuickCount(
+                name,
+                len(candidates.candidates),
+                len(engulfs),
+                len(result.trades),
+                len(result.trades) / weeks,
+                number + 1,
+                elapsed,
+                scan_cached[number],
             )
+
+        def count_batch_parallel(batch: Sequence[str]) -> None:
+            tasks = []
+            for name in batch:
+                number = name_group[name]
+                variant = _scope_config(
+                    configs[name],
+                    scopes_for(configs[name])[-1],
+                    commission=configs[name].backtest.commission_usd_per_lot,
+                    stop_rule=True,
+                )
+                tasks.append(
+                    (name, variant, str(scan_paths[number]), weeks, number + 1, scan_cached[number])
+                )
+            with ProcessPoolExecutor(
+                max_workers=min(jobs, len(tasks)),
+                initializer=_init_quick_worker,
+                initargs=(str(share_dir), news),
+            ) as pool:
+                for row in pool.map(_preset_task, tasks):
+                    name, instants, setups, trades, tpw, group, elapsed, cached = row
+                    counts[name] = QuickCount(name, instants, setups, trades, tpw, group, elapsed, cached)
+                    tick(
+                        f"preset {name}: {instants} candidates, {trades} trades, {_fmt_duration(elapsed)}"
+                        + (" (scan cached)" if cached else "")
+                    )
+
+        for batch_number, batch in enumerate(batches, start=1):
+            say(f"batch {batch_number}/{len(batches)}: {', '.join(batch)}")
+            if jobs > 1 and len(batch) > 1:
+                count_batch_parallel(batch)
+            else:
+                for name in batch:
+                    counts[name] = count_one(name)
+                    tick(
+                        f"preset {name}: {counts[name].candidate_instants} candidates, "
+                        f"{counts[name].trades} trades, {_fmt_duration(counts[name].elapsed_s)}"
+                        + (" (scan cached)" if counts[name].scan_cached else "")
+                    )
+            finished = [n for n in chosen if n in counts]
+            if results_path is not None:
+                write_quick_count_csv(results_path, counts, finished)
+                say(f"wrote {results_path.name} ({len(finished)} preset(s) so far)")
+            # print this batch's numbers immediately (not only at the end)
+            print_rows = _quick_rows(counts, batch)
+            table = pd.DataFrame(print_rows).to_string(index=False)
+            header = f"batch {batch_number}/{len(batches)} results:"
+            say(header)
+            print(header)
+            print(table)
+            print()
 
     lines: list[str] = list(notes)
     lines.append(
@@ -449,6 +812,7 @@ def quick_count(
         ("Trades (both windows, shared risk counters, net costs)", [f"{counts[n].trades}{'*' if counts[n].trades < minimum else ''}" for n in chosen]),
         ("Trades per week", [f"{counts[n].trades_per_week:.2f}" for n in chosen]),
         ("Candidate scan group", [str(counts[n].scan_group) for n in chosen]),
+        ("Scan from cache", ["yes" if counts[n].scan_cached else "no" for n in chosen]),
     ]
     lines += [""] + _render_grid(chosen, rows)
     lines += [
@@ -457,5 +821,10 @@ def quick_count(
         "Trades per week = trades / weeks of the first part (calendar weeks, including weekends).",
         "R:R below 1.0 (or a target at 1.0R) needs a win rate above 50% to break even, and more once the spread and commission are paid.",
         "No outcome statistic (win rate, R, drawdown) is computed here; use `study` / `compare-presets` for that.",
+        f"Scan cache: {cache_dir if use_cache else '(disabled)'}; presets that only change checks 7-9 reuse the same cached candidates.",
+        f"--jobs {jobs} spreads scan misses and presets inside a batch across processes; M1 is shared via memmap (one view per worker, not pickled per task).",
+        f"--batch-size {batch_size}: each batch is printed and written to the CSV before the next starts"
+        + (f" ({results_path})" if results_path is not None else " (no results file)"),
     ]
-    return QuickCountResult("\n".join(lines), counts, weeks)
+    return QuickCountResult("\n".join(lines), counts, weeks, results_path)
+

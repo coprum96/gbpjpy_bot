@@ -22,3 +22,7 @@ data/*.csv
 
 # kill switch file
 STOP
+
+# quick-count scan cache and batch results
+cache/
+results/

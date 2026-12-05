@@ -10,7 +10,7 @@ Commands (this step)::
     python -m gbpjpy_bot presets                           # exactly what medium / loose / demo_lab change vs strict
     python -m gbpjpy_bot compare-presets                   # study for all presets side by side (same 70/30 split)
     python -m gbpjpy_bot --preset demo_lab paper           # any command can run under a preset
-    python -m gbpjpy_bot quick-count --preset medium       # candidates / trades / trades per week, FIRST 70% only (fast)
+    python -m gbpjpy_bot quick-count --presets main [--jobs N] [--batch-size 3]   # FIRST 70% only; progress + scan cache + batch CSV
     python -m gbpjpy_bot funnel --presets main             # instants / setups reaching each step, per preset (first 70%)
     python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
@@ -107,7 +107,9 @@ def build_parser() -> argparse.ArgumentParser:
     quick.add_argument("--presets", "--preset", nargs="+", default=None, metavar="PRESET", dest="presets",
                        help="presets to count: names, or 'main' (the four main presets) / 'all' (default: the global --preset, strict)")
     quick.add_argument("--period", choices=("first",), default="first", help="only 'first' exists: the last 30%% is never scanned here")
-    quick.add_argument("--jobs", type=int, default=1, help="candidate scans to run in parallel processes (default 1)")
+    quick.add_argument("--jobs", type=int, default=1, help="worker processes for scan misses and for presets inside a batch (default 1; M1 shared via memmap)")
+    quick.add_argument("--batch-size", type=int, default=3, help="presets per batch; each batch is printed and written to results/ before the next (default 3)")
+    quick.add_argument("--no-cache", action="store_true", help="do not read or write the scan cache under cache/quick_count/")
     quick.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
 
     cmp_presets = sub.add_parser("compare-presets", help="study for several presets side by side (same data, same 70/30 split)")
@@ -313,9 +315,23 @@ def _cmd_quick_count(cfg: Config, args: argparse.Namespace, *, active: str) -> i
         print(f"  {message}", file=sys.stderr)
 
     print("\nQuick count on the first part of the split (candidate scan of that part only) ...", file=sys.stderr)
-    result = quick_count(cfg, m1, news, names, notes=notes, jobs=args.jobs, progress=say)
+    result = quick_count(
+        cfg,
+        m1,
+        news,
+        names,
+        notes=notes,
+        jobs=args.jobs,
+        batch_size=args.batch_size,
+        cache_dir=cfg.root / "cache" / "quick_count",
+        results_dir=cfg.root / "results",
+        use_cache=not args.no_cache,
+        progress=say,
+    )
     print()
     print(result.text)
+    if result.results_path is not None:
+        print(f"\nWrote {result.results_path}", file=sys.stderr)
     return EXIT_OK
 
 
