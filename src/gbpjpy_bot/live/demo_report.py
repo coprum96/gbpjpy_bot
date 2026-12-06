@@ -20,10 +20,14 @@ def load_demo_closes(trades_csv: Path) -> pd.DataFrame:
     frame = pd.read_csv(trades_csv)
     if frame.empty or "event" not in frame.columns:
         return pd.DataFrame(columns=["r_multiple", "event"])
-    closes = frame.loc[frame["event"] == "close"].copy()
+    # Count registered closes (incl. London force-flat, which also writes event=close).
+    closes = frame.loc[frame["event"].isin(("close", "force_close"))].copy()
     if closes.empty:
         return closes
     closes["r_multiple"] = _safe_float(closes["r_multiple"])
+    # Prefer the registered close row when both force_close and close exist for the same ticket.
+    if "ticket" in closes.columns:
+        closes = closes.sort_values("event").drop_duplicates(subset=["ticket"], keep="last")
     return closes
 
 
