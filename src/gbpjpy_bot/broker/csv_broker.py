@@ -176,6 +176,30 @@ class PaperBroker(BrokerBase):
         pos.sl, pos.tp = sl, tp
         return OrderResult(True, "done", ticket=ticket, retcode=RETCODE_OK)
 
+    def close_position(self, position: Position, comment: str = "close") -> OrderResult:
+        self._require()
+        pos = self._positions.get(position.ticket)
+        if pos is None:
+            return OrderResult(False, f"position {position.ticket} not found", retcode=RETCODE_REJECTED)
+        tick = self.tick("")
+        exit_price = tick.bid if pos.direction == "long" else tick.ask
+        pnl = self._pnl(pos, exit_price)
+        self._closed.append(
+            ClosedTrade(
+                ticket=pos.ticket,
+                direction=pos.direction,
+                volume=pos.volume,
+                price_open=pos.price_open,
+                price_close=exit_price,
+                pnl_usd=pnl,
+                time_open=pos.time_open,
+                time_close=tick.time,
+                reason="manual",
+            )
+        )
+        del self._positions[pos.ticket]
+        return OrderResult(True, comment or "closed", ticket=pos.ticket, price=exit_price, retcode=RETCODE_OK)
+
     # --------------------------------------------------------------- replay driver
     @property
     def exhausted(self) -> bool:

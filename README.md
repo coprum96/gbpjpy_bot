@@ -252,6 +252,42 @@ replace `backtest` (the conservative, fast simulator); it exercises the live mac
 3. `python -m gbpjpy_bot check-config` - fix `broker.server_timezone` if it reports a mismatch.
 4. `python -m gbpjpy_bot demo-live` (Ctrl+C stops it; open positions stay at the broker with SL/TP).
 
+### demo-run — frozen London `trend_m15_ema50` on a DEMO account (Windows / PowerShell)
+
+Live DEMO execution of the **frozen** range-breakout preset `trend_m15_ema50` (GBPJPY, London session, Israel clocks
+with DST via UTC). Strategy parameters are not changed; the hold-out is not retuned. Orders go to the demo account
+by default; use `--dry-run` to log only.
+
+**PowerShell (Windows machine with MT5 already open and logged into DEMO, Algo Trading enabled):**
+
+```powershell
+cd path\to\gbpjpy_bot
+.\.venv\Scripts\Activate.ps1
+python -m gbpjpy_bot check-config
+python -m gbpjpy_bot demo-run --preset trend_m15_ema50
+# optional: log signals without sending orders
+python -m gbpjpy_bot demo-run --preset trend_m15_ema50 --dry-run
+# after some sessions:
+python -m gbpjpy_bot demo-report
+```
+
+If the terminal is already logged in, leave `MT5_LOGIN` / `MT5_PASSWORD` empty in `.env` so the bot attaches to that
+session; set `MT5_TERMINAL_PATH` if `initialize()` cannot find the terminal. Credentials are never printed.
+
+Behaviour:
+
+* **Hard DEMO guard** — on start (and before every order) `account_info().trade_mode` must be DEMO; otherwise the
+  process exits and never calls `order_send` on a real account.
+* **Lock file** `logs/demo_run.lock` — a second `demo-run` refuses to start.
+* **Signals** — same `scan_day_session` path as the range-breakout lab; evaluated on each newly closed M15 candle;
+  at most one position per signal; open positions are detected by magic `20260606` so a restart does not duplicate.
+* **Sizing** — `0.5%` of balance ≈ 1R; lot from tick value / tick size, rounded down to volume step, clamped to min/max.
+  SL/TP from the preset; comment `bot_trend_m15_ema50`.
+* **Kill-switch** — max 3 trades/day, max 3 consecutive losses, max −3R daily; then no new entries until the next
+  Israel calendar day.
+* **Logs** — every decision in `logs/demo_trades.csv` (Israel timestamps); daily summary under `logs/demo_daily/`.
+* **demo-report** — live closes vs hold-out reference (200 trades, avg +0.039R, win 45%).
+
 **Disable Windows sleep and hibernate while the bot runs** (Settings > System > Power: "Screen and sleep" = Never
 for plugged-in PCs; `powercfg /change standby-timeout-ac 0` and `powercfg /hibernate off`). A sleeping PC stops
 the bot while positions stay open. Also stop Windows Update restarts during sessions and keep the MT5 terminal running.

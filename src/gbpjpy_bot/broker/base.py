@@ -151,3 +151,7 @@ class BrokerBase(ABC):
     @abstractmethod
     def modify_sl(self, ticket: int, sl: float, tp: float) -> OrderResult:
         """Move the stop-loss of an open position (``tp`` is re-sent unchanged)."""
+
+    def close_position(self, position: Position, comment: str = "close") -> OrderResult:
+        """Market-close an open position. Optional for brokers that only manage SL/TP exits."""
+        raise BrokerError("close_position is not implemented for this broker")

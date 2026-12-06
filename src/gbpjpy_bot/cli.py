@@ -17,9 +17,10 @@ Commands (this step)::
     python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
     python -m gbpjpy_bot demo-live                         # live engine on an MT5 DEMO account (Windows)
+    python -m gbpjpy_bot demo-run --preset trend_m15_ema50  # DEMO live for frozen London range-breakout
+    python -m gbpjpy_bot demo-run --preset trend_m15_ema50 --dry-run
+    python -m gbpjpy_bot demo-report                       # demo-run CSV stats vs hold-out reference
     python -m gbpjpy_bot check-config                      # config + MT5 server time vs UTC vs Asia/Jerusalem
-
-None of these commands connects to a broker or places orders.
 """
 
 from __future__ import annotations
@@ -141,6 +142,24 @@ def build_parser() -> argparse.ArgumentParser:
     paper.add_argument("-q", "--quiet", action="store_true", help="only warnings on the console")
 
     sub.add_parser("demo-live", help="run the live engine on the MT5 DEMO account (Windows; refuses non-demo accounts)")
+
+    demo_run = sub.add_parser(
+        "demo-run",
+        help="DEMO-only live runner for frozen range-breakout preset trend_m15_ema50 (Windows + MT5; refuses non-demo)",
+    )
+    demo_run.add_argument(
+        "--preset",
+        dest="demo_rb_preset",
+        default="trend_m15_ema50",
+        help="range-breakout preset (default / frozen: trend_m15_ema50)",
+    )
+    demo_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="log signals and sizing but never send orders",
+    )
+
+    sub.add_parser("demo-report", help="print demo-run trade stats from logs/demo_trades.csv next to hold-out reference")
 
     check = sub.add_parser("check-config", help="validate the config; on Windows also compare MT5 server time with UTC")
     check.add_argument("--offline", action="store_true", help="do not contact MT5 (print the computer's clocks only)")
@@ -549,6 +568,47 @@ def _cmd_demo_live(cfg: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_demo_run(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.broker.base import BrokerError, NotDemoAccountError
+    from gbpjpy_bot.broker.mt5_broker import MT5Broker
+    from gbpjpy_bot.live.demo_run import DemoRunLockError, run_demo
+
+    if cfg.broker.type != "mt5":
+        print('error: demo-run needs broker.type: "mt5" in config.yaml', file=sys.stderr)
+        return EXIT_ERROR
+    preset = getattr(args, "demo_rb_preset", None) or cfg.demo_run.preset
+    if preset not in cfg.range_breakout.presets:
+        print(f"error: unknown range-breakout preset {preset!r}", file=sys.stderr)
+        return EXIT_ERROR
+    _load_env(cfg)
+    configure_logging(cfg, console_level="INFO")
+    mode = "DRY-RUN (no orders)" if args.dry_run else "LIVE DEMO ORDERS"
+    print(
+        f"demo-run preset={preset} magic={cfg.demo_run.magic_number} mode={mode}. "
+        "Hard DEMO guard is on; real accounts are refused.",
+        file=sys.stderr,
+    )
+    try:
+        run_demo(cfg, preset=preset, dry_run=bool(args.dry_run), broker=MT5Broker(cfg))
+    except DemoRunLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except NotDemoAccountError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except BrokerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+def _cmd_demo_report(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.live.demo_report import format_demo_report
+
+    print(format_demo_report(cfg))
+    return EXIT_OK
+
+
 def _cmd_check_config(cfg: Config, args: argparse.Namespace) -> int:
     from gbpjpy_bot.broker.base import BrokerError, NotDemoAccountError
     from gbpjpy_bot.broker.mt5_broker import MT5Broker
@@ -599,8 +659,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
-        if args.command in ("presets", "compare-presets", "range-breakout") or getattr(args, "presets", None):
-            if args.preset != "strict":
+        if args.command in ("presets", "compare-presets", "range-breakout", "demo-run", "demo-report") or getattr(
+            args, "presets", None
+        ):
+            if args.command not in ("demo-run", "demo-report") and args.preset != "strict":
                 print("note: --preset is ignored by this command (it always starts from strict)", file=sys.stderr)
         elif args.preset != "strict":
             from gbpjpy_bot.presets import apply_preset, preset_diff
@@ -634,6 +696,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_paper(cfg, args)
         if args.command == "demo-live":
             return _cmd_demo_live(cfg, args)
+        if args.command == "demo-run":
+            return _cmd_demo_run(cfg, args)
+        if args.command == "demo-report":
+            return _cmd_demo_report(cfg, args)
         if args.command == "check-config":
             return _cmd_check_config(cfg, args)
         if args.command == "make-sample":

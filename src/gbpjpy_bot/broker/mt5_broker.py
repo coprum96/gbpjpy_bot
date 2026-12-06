@@ -344,3 +344,28 @@ class MT5Broker(BrokerBase):
             "tp": float(tp),
         }
         return self._result(self.mt5.order_send(request))
+
+    def close_position(self, position: Position, comment: str = "close") -> OrderResult:
+        """Market-close by ticket (demo guard applied). Used for London ``close_at`` force-flat."""
+        self._guard_connection()
+        self._require_demo()
+        symbol = self.cfg.instrument.symbol
+        tick = self.mt5.symbol_info_tick(symbol)
+        if tick is None:
+            self._connected = False
+            raise BrokerConnectionError(f"symbol_info_tick({symbol}) failed: {self._last_error()}")
+        buy_to_close = position.direction == "short"
+        request = {
+            "action": self.mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": float(position.volume),
+            "type": self.mt5.ORDER_TYPE_BUY if buy_to_close else self.mt5.ORDER_TYPE_SELL,
+            "position": int(position.ticket),
+            "price": float(tick.ask if buy_to_close else tick.bid),
+            "deviation": self.cfg.broker.order.deviation_points,
+            "magic": int(position.magic),
+            "comment": comment[:31],
+            "type_time": self.mt5.ORDER_TIME_GTC,
+            "type_filling": self._filling(),
+        }
+        return self._result(self.mt5.order_send(request))

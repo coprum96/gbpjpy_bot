@@ -197,7 +197,10 @@ def test_the_demo_guard_is_not_configuration() -> None:
     assert mt5_broker.DEMO_TRADE_MODE == 0
     source = inspect.getsource(mt5_broker.MT5Broker._require_demo)
     assert "cfg" not in source and "config" not in source  # the guard never reads a setting
-    assert not any("demo" in key.lower() for key in Config.model_fields)  # no config key for it
+    # No config key that can switch the hard DEMO guard off. ``demo_run`` is the live runner
+    # section (magic / logs / kill-switch); it does not bypass _require_demo.
+    guard_like = [k for k in Config.model_fields if "demo" in k.lower() and k != "demo_run"]
+    assert guard_like == []
 
 
 # ================================================================================= scan sharing

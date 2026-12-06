@@ -459,6 +459,30 @@ range_breakout:
       overrides: {"sessions_enabled": ["ny_cash_15"], "require_london_same_direction": true, "fixed_r": 1.0}
 
 # ----------------------------------------------------------------------------------------------------------------
+# DEMO-RUN: live DEMO execution of a frozen range-breakout preset (``python -m gbpjpy_bot demo-run``).
+# Attaches to an already-open MT5 terminal. Hard DEMO guard is in the broker (no real-account path).
+# Strategy parameters of trend_m15_ema50 are not changed here — only execution / risk / logging.
+demo_run:
+  preset: "trend_m15_ema50"           # frozen London M15 EMA50 range-breakout
+  magic_number: 20260606
+  comment: "bot_trend_m15_ema50"
+  risk_per_trade_pct: 0.5             # ~250 USD = 1R on a 50k demo
+  max_trades_per_day: 3
+  max_consecutive_losses: 3
+  max_daily_loss_r: 3.0               # stop new entries for the day at -3R realised
+  max_spread_pips: 4.0                # skip entry when live spread is wider
+  m1_lookback_bars: 2500              # enough closed M1 for M15 EMA(50) + London day
+  poll_interval_seconds: 5
+  heartbeat_minutes: 5
+  lock_file: "logs/demo_run.lock"
+  trades_csv: "logs/demo_trades.csv"
+  daily_summary_dir: "logs/demo_daily"
+  state_file: "logs/demo_run_state.json"
+  holdout_trades: 200                 # printed by demo-report (reference only; not retuned)
+  holdout_avg_r: 0.039
+  holdout_win_rate_pct: 45.0
+
+# ----------------------------------------------------------------------------------------------------------------
 # PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`
 # (any command); `python -m gbpjpy_bot presets [--all]` prints exactly what each one changes against `strict`.
 #

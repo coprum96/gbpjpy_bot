@@ -489,6 +489,34 @@ class PaperCfg(_Section):
     check_directory = field_validator("directory")(_v_path)
 
 
+class DemoRunCfg(_Section):
+    """DEMO-only live runner for a frozen range-breakout preset (see ``demo-run``)."""
+
+    preset: str = "trend_m15_ema50"
+    magic_number: int = 20260606
+    comment: str = "bot_trend_m15_ema50"
+    risk_per_trade_pct: float = Field(default=0.5, gt=0)
+    max_trades_per_day: int = Field(default=3, ge=1)
+    max_consecutive_losses: int = Field(default=3, ge=1)
+    max_daily_loss_r: float = Field(default=3.0, gt=0)
+    max_spread_pips: float = Field(default=4.0, gt=0)
+    m1_lookback_bars: int = Field(default=2500, ge=500)
+    poll_interval_seconds: float = Field(default=5.0, gt=0)
+    heartbeat_minutes: float = Field(default=5.0, gt=0)
+    lock_file: str = "logs/demo_run.lock"
+    trades_csv: str = "logs/demo_trades.csv"
+    daily_summary_dir: str = "logs/demo_daily"
+    state_file: str = "logs/demo_run_state.json"
+    holdout_trades: int = Field(default=200, ge=0)
+    holdout_avg_r: float = 0.039
+    holdout_win_rate_pct: float = 45.0
+
+    check_lock_file = field_validator("lock_file")(_v_path)
+    check_trades_csv = field_validator("trades_csv")(_v_path)
+    check_daily_summary_dir = field_validator("daily_summary_dir")(_v_path)
+    check_state_file = field_validator("state_file")(_v_path)
+
+
 class ExamplesCfg(_Section):
     file: str
     file_timezone: str
@@ -716,6 +744,7 @@ class Config(_Section):
     backtest: BacktestCfg
     study: StudyCfg
     range_breakout: RangeBreakoutCfg
+    demo_run: DemoRunCfg = Field(default_factory=DemoRunCfg)
     presets: dict[str, PresetCfg]
 
     _root: Path = PrivateAttr(default_factory=Path.cwd)
