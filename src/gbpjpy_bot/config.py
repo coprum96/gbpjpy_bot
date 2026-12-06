@@ -593,7 +593,10 @@ class PresetCfg(_Section):
 
 
 class RangeBreakoutSessionCfg(_Section):
-    """One session's range / entry / forced-exit clocks (``session.timezone``, Israel by default)."""
+    """One session's range / entry / forced-exit clocks.
+
+    ``timezone`` defaults to the lab's Israel zone; cash-open New York experiments set ``America/New_York``.
+    """
 
     name: str
     range_start: time
@@ -601,11 +604,19 @@ class RangeBreakoutSessionCfg(_Section):
     entry_start: time
     entry_end: time
     close_at: time
+    timezone: Optional[str] = None
 
     @field_validator("range_start", "range_end", "entry_start", "entry_end", "close_at", mode="before")
     @classmethod
     def _parse(cls, v: Any) -> time:
         return _parse_time_value(v)
+
+    @field_validator("timezone")
+    @classmethod
+    def _tz(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return None
+        return _check_timezone(v)
 
     @model_validator(mode="after")
     def _order(self) -> "RangeBreakoutSessionCfg":
@@ -645,6 +656,14 @@ class RangeBreakoutCfg(_Section):
     sessions_enabled: list[str]
     sessions: dict[str, RangeBreakoutSessionCfg]
     trend_filter: RangeBreakoutTrendFilterCfg
+    entry_style: Literal["breakout", "fade", "retest"] = "breakout"
+    """``breakout`` = first M5 close beyond the range; ``fade`` = mean reversion after a failed breakout; ``retest`` = breakout then retest."""
+    fade_max_bars: int = Field(default=3, ge=1)
+    """M5 candles after the breakout within which a close back inside the range may trigger a fade."""
+    retest_max_bars: int = Field(default=6, ge=1)
+    """M5 candles after the breakout within which a retest + close beyond the level may trigger entry."""
+    require_london_same_direction: bool = False
+    """If true, keep a New York signal only when London that calendar day broke out in the same direction."""
     presets: dict[str, RangeBreakoutPresetCfg]
     cache_dir: str
     results_dir: str

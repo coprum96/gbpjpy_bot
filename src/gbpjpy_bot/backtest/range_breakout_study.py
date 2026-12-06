@@ -12,7 +12,7 @@ import math
 import pickle
 import time
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from gbpjpy_bot.backtest.engine import Trade, default_symbol_spec, trade_money
-from gbpjpy_bot.backtest.metrics import max_drawdown, r_stats
+from gbpjpy_bot.backtest.metrics import r_stats
 from gbpjpy_bot.backtest.simulator import MarketArrays
 from gbpjpy_bot.backtest.study import split_boundary
 from gbpjpy_bot.config import Config, RangeBreakoutCfg
@@ -62,6 +62,60 @@ def range_preset_names(cfg: Config) -> list[str]:
     names = list(cfg.range_breakout.presets)
     return ["base"] + [n for n in names if n != "base"]
 
+
+NY_LAB_PREFIX = "ny_"
+LONDON_TREND_PRESET = "trend_m15_ema50"
+
+
+def ny_lab_preset_names(cfg: Config) -> list[str]:
+    """New York cash-open experiment presets (names starting with ``ny_``), config order."""
+    return [n for n in range_preset_names(cfg) if n.startswith(NY_LAB_PREFIX)]
+
+
+def _is_ny_lab_preset(name: str) -> bool:
+    return name.startswith(NY_LAB_PREFIX)
+
+
+def _best_ny_preset(runs: dict[str, RangeBreakoutRun], ny_names: Sequence[str]) -> Optional[str]:
+    """Pick the best NY preset by trades/week, then lower max drawdown in R."""
+    candidates = [n for n in ny_names if n in runs]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda n: (runs[n].trades_per_week, -runs[n].max_dd_r))
+
+
+def _merge_trade_lists(*lists: Sequence[Trade]) -> list[Trade]:
+    """Merge trade lists by signal time and renumber."""
+    merged = sorted((t for group in lists for t in group), key=lambda t: t.signal_time)
+    return [replace(trade, number=i) for i, trade in enumerate(merged, start=1)]
+
+
+def _combined_run(
+    name: str,
+    london: RangeBreakoutRun,
+    ny: RangeBreakoutRun,
+    weeks: float,
+    z: float,
+) -> RangeBreakoutRun:
+    trades = _merge_trade_lists(london.trade_list, ny.trade_list)
+    stats = r_stats(trades, z)
+    by_session: dict[str, dict[str, float]] = {}
+    for session in sorted({t.window for t in trades}):
+        by_session[session] = _session_stats([t for t in trades if t.window == session], z)
+    return RangeBreakoutRun(
+        name=name,
+        signals=london.signals + ny.signals,
+        trades=stats.trades,
+        trades_per_week=stats.trades / weeks if weeks > 0 else 0.0,
+        win_rate=stats.win_rate,
+        avg_r=stats.avg_r,
+        total_r=stats.total_r if stats.trades else 0.0,
+        max_dd_r=stats.max_dd_r if stats.trades else 0.0,
+        by_session=by_session,
+        elapsed_s=london.elapsed_s + ny.elapsed_s,
+        cached=london.cached and ny.cached,
+        trade_list=tuple(trades),
+    )
 
 def render_range_preset_diff(cfg: Config, names: Sequence[str] = ()) -> str:
     """Text of what each preset changes against ``base``."""
@@ -418,17 +472,24 @@ def run_range_breakout(
     for name in chosen:
         if name not in cfg.range_breakout.presets:
             raise ValueError(f"unknown range-breakout preset {name!r}")
+    # When NY lab presets are present, also run frozen London trend for the combined row.
+    ny_in_run = [n for n in chosen if _is_ny_lab_preset(n)]
+    want_combined = bool(ny_in_run) and LONDON_TREND_PRESET in cfg.range_breakout.presets
+    run_order = list(chosen)
+    if want_combined and LONDON_TREND_PRESET not in run_order:
+        run_order.append(LONDON_TREND_PRESET)
 
     boundary = split_boundary(m1, cfg)
     end = boundary - pd.Timedelta(nanoseconds=1)
     weeks = (boundary - m1.index[0]) / pd.Timedelta(days=7)
     israel = get_zoneinfo(cfg.session.timezone)
     minimum = cfg.backtest.min_trades_for_confidence
+    z = cfg.study.statistics.confidence_z
     if cache_dir is None:
         cache_dir = cfg.root / cfg.range_breakout.cache_dir
     results_path = (results_dir / f"range_breakout_{date.today():%Y%m%d}.csv") if results_dir is not None else None
 
-    total = len(chosen)
+    total = len(run_order)
     done = 0
     started_all = time.monotonic()
     runs: dict[str, RangeBreakoutRun] = {}
@@ -446,11 +507,11 @@ def run_range_breakout(
         signals, trades, cached, elapsed = _run_preset(
             variant, m1, end, weeks, cache_dir=cache_dir, use_cache=use_cache
         )
-        stats = r_stats(trades, cfg.study.statistics.confidence_z)
+        stats = r_stats(trades, z)
         by_session: dict[str, dict[str, float]] = {}
         sessions = sorted({t.window for t in trades})
         for session in sessions:
-            by_session[session] = _session_stats([t for t in trades if t.window == session], cfg.study.statistics.confidence_z)
+            by_session[session] = _session_stats([t for t in trades if t.window == session], z)
         return RangeBreakoutRun(
             name=name,
             signals=len(signals),
@@ -466,7 +527,7 @@ def run_range_breakout(
             trade_list=tuple(trades),
         )
 
-    batches = [chosen[i : i + batch_size] for i in range(0, len(chosen), batch_size)]
+    batches = [run_order[i : i + batch_size] for i in range(0, len(run_order), batch_size)]
     say(
         f"range-breakout FIRST {cfg.study.split.first_fraction * 100:.0f}% only "
         f"({m1.index[0].tz_convert(israel):%Y-%m-%d} .. {(boundary - pd.Timedelta(days=1)).tz_convert(israel):%Y-%m-%d} Israel, "
@@ -493,7 +554,7 @@ def run_range_breakout(
                     f"preset {name}: {run.signals} signals, {run.trades} trades, {_fmt_duration(run.elapsed_s)}"
                     + (" (cache)" if run.cached else "")
                 )
-        finished = [n for n in chosen if n in runs]
+        finished = [n for n in run_order if n in runs]
         if results_path is not None:
             write_range_breakout_csv(results_path, runs, finished, minimum, weeks)
             say(f"wrote {results_path.name} ({len(finished)} preset(s) so far)")
@@ -504,16 +565,33 @@ def run_range_breakout(
         print(table)
         print()
 
+    report_order = list(chosen)
+    combined_name: Optional[str] = None
+    best_ny: Optional[str] = None
+    if want_combined and LONDON_TREND_PRESET in runs:
+        best_ny = _best_ny_preset(runs, ny_in_run)
+        if best_ny is not None:
+            combined_name = f"london_trend+{best_ny}"
+            runs[combined_name] = _combined_run(
+                combined_name, runs[LONDON_TREND_PRESET], runs[best_ny], weeks, z
+            )
+            if LONDON_TREND_PRESET not in report_order:
+                report_order.append(LONDON_TREND_PRESET)
+            report_order.append(combined_name)
+
+    if results_path is not None:
+        write_range_breakout_csv(results_path, runs, report_order, minimum, weeks)
+
     lines = list(notes)
     lines.append(
         f"RANGE BREAKOUT {cfg.instrument.symbol}: FIRST {cfg.study.split.first_fraction * 100:.0f}% only - "
         f"{m1.index[0].tz_convert(israel):%Y-%m-%d} .. {(boundary - pd.Timedelta(days=1)).tz_convert(israel):%Y-%m-%d} (Israel), "
         f"{weeks:.1f} weeks; the hold-out is not scanned and not printed"
     )
-    lines += ["", render_range_preset_diff(cfg, chosen), ""]
+    lines += ["", render_range_preset_diff(cfg, [n for n in report_order if n in cfg.range_breakout.presets]), ""]
     header = ["preset", "trades", "trades/week", "win%", "avg R", "total R", "max DD R", "sessions"]
     grid: list[list[str]] = []
-    for name in chosen:
+    for name in report_order:
         run = runs[name]
         flag = "*" if run.trades < minimum else ""
         sess = ", ".join(
@@ -539,7 +617,12 @@ def run_range_breakout(
 
     lines += [fmt(header), "  ".join("-" * w for w in widths)]
     lines += [fmt(row) for row in grid]
-    for name in chosen:
+    if best_ny is not None and combined_name is not None:
+        lines.append(
+            f"combined: {LONDON_TREND_PRESET} + best NY '{best_ny}' "
+            f"(ranked by trades/week, then lower max DD R) -> {combined_name}"
+        )
+    for name in report_order:
         if runs[name].trades < minimum:
             lines.append(f"fewer than 30 trades: {name} has {runs[name].trades} trades - too few to conclude anything.")
     lines += [
@@ -844,6 +927,8 @@ def run_range_breakout_holdout(
 __all__ = [
     "HOLDOUT_LOCK_NAME",
     "HOLDOUT_PRESET",
+    "LONDON_TREND_PRESET",
+    "NY_LAB_PREFIX",
     "HoldoutLockError",
     "HoldoutResult",
     "RangeBreakoutResult",
@@ -852,6 +937,7 @@ __all__ = [
     "config_hash",
     "data_fingerprint_full",
     "holdout_lock_path",
+    "ny_lab_preset_names",
     "range_preset_names",
     "render_range_preset_diff",
     "run_range_breakout",

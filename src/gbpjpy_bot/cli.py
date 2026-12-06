@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     rb = sub.add_parser("range-breakout", help="range-breakout lab on the FIRST 70%% only (or --holdout for one-shot LAST 30%%); demo-only, no live path")
     rb.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
     rb.add_argument("--presets", "--preset", nargs="+", default=None, metavar="PRESET", dest="presets",
-                    help="range-breakout presets (default: all). Use 'list' to print what each changes against base. With --holdout: exactly one frozen preset.")
+                    help="range-breakout presets (default: all). Groups: 'all', 'ny_lab'. Use 'list' to print diffs vs base. With --holdout: exactly one frozen preset.")
     rb.add_argument("--holdout", action="store_true",
                     help="one-shot evaluation on the LAST 30%% only for one frozen preset (writes results/holdout_lock.json; refuses a second run; no bypass)")
     rb.add_argument("--period", choices=("first",), default="first", help="only 'first' exists without --holdout: the last 30%% is never scanned here")
@@ -350,17 +350,20 @@ def _cmd_quick_count(cfg: Config, args: argparse.Namespace, *, active: str) -> i
 
 
 def _expand_range_presets(cfg: Config, names: Sequence[str]) -> list[str]:
-    from gbpjpy_bot.backtest.range_breakout_study import range_preset_names
+    from gbpjpy_bot.backtest.range_breakout_study import ny_lab_preset_names, range_preset_names
 
     out: list[str] = []
     for name in names:
         if name == "all":
             out += range_preset_names(cfg)
+        elif name == "ny_lab":
+            out += ny_lab_preset_names(cfg)
         elif name in cfg.range_breakout.presets:
             out.append(name)
         else:
             raise ValueError(
-                f"unknown range-breakout preset '{name}'; available: {', '.join(range_preset_names(cfg))} (or 'all')"
+                f"unknown range-breakout preset '{name}'; available: {', '.join(range_preset_names(cfg))} "
+                "(or 'all' / 'ny_lab')"
             )
     return list(dict.fromkeys(out))
 

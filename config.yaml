@@ -324,17 +324,22 @@ study:
 # ----------------------------------------------------------------------------------------------------------------
 # RANGE BREAKOUT LAB (`python -m gbpjpy_bot range-breakout`): a second, simple strategy on the FIRST 70% only.
 # Separate from the engulfing checklist. Demo-only guard is unchanged (hard-coded in the broker; no live path here).
-# Clocks are in session.timezone (Asia/Jerusalem), DST-aware. Costs = study net model (SPREAD + safety margin + commission).
+# Clocks default to session.timezone (Asia/Jerusalem), DST-aware. Cash-open NY sessions use America/New_York.
+# Costs = study net model (SPREAD + safety margin + commission). FIRST 70% only; do not scan the hold-out here.
 range_breakout:
-  timezone: "Asia/Jerusalem"          # same zone as the rest of the study (DST-aware)
-  entry_timeframe: "M5"               # breakout confirmed by this candle's close
+  timezone: "Asia/Jerusalem"          # default zone when a session omits timezone
+  entry_timeframe: "M5"               # entry confirmed by this candle's close (closed candles only)
   min_range_pips: 10.0
   max_range_pips: 60.0
-  max_sl_pips: 30.0                   # stop = opposite side of the range, capped at this
+  max_sl_pips: 30.0                   # stop = opposite side of the range (or breakout extreme for fade), capped
   fixed_r: 1.5                        # take-profit distance = fixed_r x stop distance
   max_trades_per_day: 1               # hard day cap (multi_session raises this to 3)
-  max_trades_per_session: 1           # one breakout per session per day
+  max_trades_per_session: 1           # one trade per session per day
   sessions_enabled: ["london"]        # which sessions the active preset trades
+  entry_style: "breakout"             # breakout | fade | retest
+  fade_max_bars: 3                    # M5 bars after breakout for a close back inside (fade)
+  retest_max_bars: 6                  # M5 bars after breakout for retest + close beyond
+  require_london_same_direction: false
   sessions:
     asian:
       name: asian
@@ -357,6 +362,23 @@ range_breakout:
       entry_start: "15:30"
       entry_end: "19:00"
       close_at: "22:00"
+    # US cash open (DST-safe): range/entry/close in America/New_York local time.
+    ny_cash_15:
+      name: ny_cash_15
+      timezone: "America/New_York"
+      range_start: "09:30"
+      range_end: "10:00"
+      entry_start: "10:00"
+      entry_end: "13:00"
+      close_at: "14:00"
+    ny_cash_30:
+      name: ny_cash_30
+      timezone: "America/New_York"
+      range_start: "09:30"
+      range_end: "10:30"
+      entry_start: "10:30"
+      entry_end: "13:00"
+      close_at: "14:00"
   trend_filter:
     enabled: false
     timeframe: "M15"
@@ -379,6 +401,7 @@ range_breakout:
     window_06_09:
       description: "London range widened to 06:00-09:00 Israel."
       overrides: {"sessions.london.range_start": "06:00"}
+    # FROZEN hold-out candidate — do not change these overrides.
     trend_m15_ema50:
       description: "base plus M15 EMA(50) slope filter (long only if rising, short only if falling)."
       overrides: {"trend_filter.enabled": true}
@@ -389,7 +412,7 @@ range_breakout:
       description: "London session only (same clocks as base)."
       overrides: {"sessions_enabled": ["london"]}
     new_york:
-      description: "New York session only: range 13:00-15:30, entry 15:30-19:00 Israel."
+      description: "New York session only (Israel clocks): range 13:00-15:30, entry 15:30-19:00."
       overrides: {"sessions_enabled": ["new_york"]}
     multi_session:
       description: "Asian + London + New York; one trade per session per day (up to 3)."
@@ -397,6 +420,43 @@ range_breakout:
         "sessions_enabled": ["asian", "london", "new_york"]
         "max_trades_per_day": 3
         "max_trades_per_session": 1
+    # --- New York cash-open lab (America/New_York clocks); one trade/day; FIRST 70% only ---
+    ny_open_range_15:
+      description: "US cash open 15m ORB: range 09:30-10:00 NY, entry 10:00-13:00, close 14:00, TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_15"]}
+    ny_open_range_15_rr_1_0:
+      description: "ny_open_range_15 with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "fixed_r": 1.0}
+    ny_open_range_30:
+      description: "US cash open 30m ORB: range 09:30-10:30 NY, entry 10:30-13:00, close 14:00, TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_30"]}
+    ny_open_range_30_rr_1_0:
+      description: "ny_open_range_30 with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_30"], "fixed_r": 1.0}
+    ny_fade:
+      description: "Cash-open fade: failed breakout then M5 close back inside within 3 bars; SL beyond extreme; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "entry_style": "fade"}
+    ny_fade_rr_1_0:
+      description: "ny_fade with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "entry_style": "fade", "fixed_r": 1.0}
+    ny_retest:
+      description: "Cash-open retest: breakout, retest broken level, enter on M5 close beyond within 6 bars; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "entry_style": "retest"}
+    ny_retest_rr_1_0:
+      description: "ny_retest with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "entry_style": "retest", "fixed_r": 1.0}
+    ny_trend:
+      description: "Cash-open breakout filtered by M15 EMA(50) slope (same filter as London trend); TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "trend_filter.enabled": true}
+    ny_trend_rr_1_0:
+      description: "ny_trend with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "trend_filter.enabled": true, "fixed_r": 1.0}
+    ny_trend_london_dir:
+      description: "Cash-open breakout only if same direction as that day's London trade; skip if London had none; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "require_london_same_direction": true}
+    ny_trend_london_dir_rr_1_0:
+      description: "ny_trend_london_dir with take-profit at 1.0R."
+      overrides: {"sessions_enabled": ["ny_cash_15"], "require_london_same_direction": true, "fixed_r": 1.0}
 
 # ----------------------------------------------------------------------------------------------------------------
 # PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`

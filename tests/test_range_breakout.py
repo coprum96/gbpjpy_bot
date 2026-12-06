@@ -123,10 +123,31 @@ def test_simulate_market_hits_tp(base_cfg) -> None:
 
 
 def test_range_presets_exist_and_base_is_clean(base_cfg) -> None:
+    from gbpjpy_bot.backtest.range_breakout_study import ny_lab_preset_names
+
     names = range_preset_names(base_cfg)
     assert names[0] == "base"
     for needed in ("rr_1_0", "rr_2_0", "window_08_09", "window_06_09", "trend_m15_ema50", "asian", "london", "new_york", "multi_session"):
         assert needed in names
+    ny_needed = (
+        "ny_open_range_15",
+        "ny_open_range_15_rr_1_0",
+        "ny_open_range_30",
+        "ny_open_range_30_rr_1_0",
+        "ny_fade",
+        "ny_fade_rr_1_0",
+        "ny_retest",
+        "ny_retest_rr_1_0",
+        "ny_trend",
+        "ny_trend_rr_1_0",
+        "ny_trend_london_dir",
+        "ny_trend_london_dir_rr_1_0",
+    )
+    for needed in ny_needed:
+        assert needed in names
+    assert ny_lab_preset_names(base_cfg) == list(ny_needed)
+    # Frozen London hold-out candidate must stay untouched.
+    assert base_cfg.range_breakout.presets["trend_m15_ema50"].overrides == {"trend_filter.enabled": True}
     assert base_cfg.range_breakout.presets["base"].overrides == {}
     assert apply_range_preset(base_cfg, "rr_1_0").range_breakout.fixed_r == 1.0
     assert apply_range_preset(base_cfg, "rr_2_0").range_breakout.fixed_r == 2.0
@@ -136,6 +157,17 @@ def test_range_presets_exist_and_base_is_clean(base_cfg) -> None:
     multi = apply_range_preset(base_cfg, "multi_session").range_breakout
     assert multi.sessions_enabled == ["asian", "london", "new_york"]
     assert multi.max_trades_per_day == 3
+    ny15 = apply_range_preset(base_cfg, "ny_open_range_15").range_breakout
+    assert ny15.sessions_enabled == ["ny_cash_15"]
+    assert ny15.sessions["ny_cash_15"].timezone == "America/New_York"
+    assert ny15.sessions["ny_cash_15"].range_start == time(9, 30)
+    assert ny15.sessions["ny_cash_15"].range_end == time(10, 0)
+    fade = apply_range_preset(base_cfg, "ny_fade").range_breakout
+    assert fade.entry_style == "fade" and fade.fade_max_bars == 3
+    retest = apply_range_preset(base_cfg, "ny_retest").range_breakout
+    assert retest.entry_style == "retest" and retest.retest_max_bars == 6
+    london_dir = apply_range_preset(base_cfg, "ny_trend_london_dir").range_breakout
+    assert london_dir.require_london_same_direction is True
 
 
 def test_run_range_breakout_first_part_only_and_reports_stats(base_cfg, tmp_path) -> None:
@@ -204,3 +236,206 @@ def test_holdout_slice_does_not_overlap_first_70(base_cfg, tmp_path) -> None:
     assert "LAST 30%" in result.text or "hold-out" in result.text.lower()
     assert "POSITIVE" in result.text or "NOT positive" in result.text
     assert "at least 30" in result.text or "BELOW 30" in result.text
+
+
+def _ny_cash_day(*, style: str) -> pd.DataFrame:
+    """Synthetic Tuesday with a 20-pip US cash-open range and a known post-open path.
+
+    Winter EST (UTC-5): range 09:30-10:00 NY = 14:30-15:00 UTC; entry from 15:00 UTC.
+    ``style``:
+      * ``fade`` — breakout long on first M5, then close back inside on the 2nd following M5.
+      * ``retest`` — breakout long, touch the high on next M5, close beyond again on the M5 after that.
+      * ``breakout_only`` — breakout long and stay above (no fade / no retest).
+    """
+    from datetime import date as date_cls
+
+    assert date_cls(2024, 2, 6).weekday() == 1  # Tuesday
+    # Range 14:30-14:59 UTC: 190.00-190.20
+    range_rows = []
+    for i in range(30):
+        mid = 190.10 + (0.10 if (i // 5) % 2 == 0 else -0.10)
+        range_rows.append((mid, max(mid, 190.20), min(mid, 190.00), mid, 10.0, 15.0))
+    range_part = make_candles("2024-02-06 14:30", range_rows, minutes=1)
+
+    # First entry M5 15:00-15:04 UTC: close above range high (long breakout).
+    breakout = []
+    for i in range(5):
+        close = 190.15 + 0.03 * (i + 1)  # ends at 190.30
+        breakout.append((190.20, max(190.25, close), 190.15, close, 10.0, 15.0))
+    breakout_part = make_candles("2024-02-06 15:00", breakout, minutes=1)
+
+    if style == "fade":
+        # Next M5 15:05-15:09: still outside (extends extreme).
+        still_out = []
+        for i in range(5):
+            close = 190.32 + 0.01 * i
+            still_out.append((190.30, close + 0.02, 190.28, close, 10.0, 15.0))
+        still_part = make_candles("2024-02-06 15:05", still_out, minutes=1)
+        # M5 15:10-15:14: closes back inside the range (fade trigger). Closed-candle only.
+        fade_rows = []
+        for i in range(5):
+            close = 190.28 - 0.04 * (i + 1)  # ends at 190.08 (inside 190.00-190.20)
+            fade_rows.append((190.30, 190.32, min(190.05, close), close, 10.0, 15.0))
+        fade_part = make_candles("2024-02-06 15:10", fade_rows, minutes=1)
+        tail = make_candles(
+            "2024-02-06 15:15",
+            [(190.08, 190.10, 190.06, 190.08, 5.0, 15.0)] * 45,
+            minutes=1,
+        )
+        entry_block = pd.concat([breakout_part, still_part, fade_part, tail])
+    elif style == "retest":
+        # M5 15:05-15:09: dips to the broken level (retest) but closes still above? or inside then beyond.
+        # Retest: low touches 190.20; close can be above or below — then next M5 closes beyond again.
+        retest_rows = []
+        for i in range(5):
+            # Touch the broken level on the low; M5 close stays inside (not beyond yet).
+            close = 190.18
+            retest_rows.append((190.22, 190.24, 190.17, close, 10.0, 15.0))  # low 190.17 <= 190.20
+        retest_part = make_candles("2024-02-06 15:05", retest_rows, minutes=1)
+        # M5 15:10-15:14: closes back beyond the level (entry).
+        beyond = []
+        for i in range(5):
+            close = 190.22 + 0.02 * (i + 1)  # ends 190.32
+            beyond.append((190.20, max(190.25, close), 190.18, close, 10.0, 15.0))
+        beyond_part = make_candles("2024-02-06 15:10", beyond, minutes=1)
+        tail = make_candles(
+            "2024-02-06 15:15",
+            [(190.32, 190.34, 190.30, 190.32, 5.0, 15.0)] * 45,
+            minutes=1,
+        )
+        entry_block = pd.concat([breakout_part, retest_part, beyond_part, tail])
+    else:
+        # Stay above the range — no fade / no qualifying retest+beyond sequence required.
+        stay = []
+        for i in range(60):
+            close = 190.30 + 0.005 * i
+            stay.append((close, close + 0.02, close - 0.01, close, 10.0, 15.0))
+        entry_block = pd.concat([breakout_part, make_candles("2024-02-06 15:05", stay, minutes=1)])
+
+    pre = make_candles("2024-02-05 00:00", [(190.1, 190.12, 190.08, 190.1, 5.0, 15.0)] * (24 * 60), minutes=1)
+    post = make_candles("2024-02-07 00:00", [(190.3, 190.32, 190.28, 190.3, 5.0, 15.0)] * (10 * 24 * 60), minutes=1)
+    return pd.concat([pre, range_part, entry_block, post])
+
+
+def test_ny_fade_enters_against_breakout_on_closed_m5_only(base_cfg) -> None:
+    from datetime import date as date_cls
+
+    from gbpjpy_bot.data.resample import resample_ohlcv
+
+    frame = _ny_cash_day(style="fade")
+    rb = apply_range_preset(base_cfg, "ny_fade").range_breakout
+    session = rb.sessions["ny_cash_15"]
+    m5 = resample_ohlcv(frame, "M5")
+    signal = scan_day_session(
+        frame,
+        m5,
+        None,
+        date_cls(2024, 2, 6),
+        session,
+        rb,
+        pip_size=base_cfg.instrument.pip_size,
+        point_size=base_cfg.instrument.point_size,
+        simulated_spread_pips=base_cfg.csv_data.simulated_spread_pips,
+    )
+    assert signal is not None
+    assert signal.style == "fade"
+    assert signal.direction == "short"  # against the long breakout
+    assert signal.session == "ny_cash_15"
+    # Stop beyond the breakout extreme (above the post-breakout highs), not the range high alone.
+    assert signal.sl >= signal.range_high
+    # Entry uses only a closed M5: signal_time is an M5 close instant.
+    assert signal.signal_time.minute % 5 == 0
+    # No look-ahead: the fade close is the 15:15 UTC close of the 15:10 M5.
+    assert signal.signal_time == pd.Timestamp("2024-02-06 15:15", tz="UTC")
+
+
+def test_ny_fade_skips_when_price_never_returns_inside(base_cfg) -> None:
+    from datetime import date as date_cls
+
+    from gbpjpy_bot.data.resample import resample_ohlcv
+
+    frame = _ny_cash_day(style="breakout_only")
+    rb = apply_range_preset(base_cfg, "ny_fade").range_breakout
+    m5 = resample_ohlcv(frame, "M5")
+    signal = scan_day_session(
+        frame,
+        m5,
+        None,
+        date_cls(2024, 2, 6),
+        rb.sessions["ny_cash_15"],
+        rb,
+        pip_size=base_cfg.instrument.pip_size,
+        point_size=base_cfg.instrument.point_size,
+        simulated_spread_pips=base_cfg.csv_data.simulated_spread_pips,
+    )
+    assert signal is None
+
+
+def test_ny_retest_enters_after_touch_then_close_beyond(base_cfg) -> None:
+    from datetime import date as date_cls
+
+    from gbpjpy_bot.data.resample import resample_ohlcv
+
+    frame = _ny_cash_day(style="retest")
+    rb = apply_range_preset(base_cfg, "ny_retest").range_breakout
+    m5 = resample_ohlcv(frame, "M5")
+    signal = scan_day_session(
+        frame,
+        m5,
+        None,
+        date_cls(2024, 2, 6),
+        rb.sessions["ny_cash_15"],
+        rb,
+        pip_size=base_cfg.instrument.pip_size,
+        point_size=base_cfg.instrument.point_size,
+        simulated_spread_pips=base_cfg.csv_data.simulated_spread_pips,
+    )
+    assert signal is not None
+    assert signal.style == "retest"
+    assert signal.direction == "long"
+    assert signal.signal_time == pd.Timestamp("2024-02-06 15:15", tz="UTC")
+    assert signal.sl < signal.entry
+    assert signal.rr == pytest.approx(1.5)
+
+
+def test_ny_retest_skips_without_retest_within_window(base_cfg) -> None:
+    from datetime import date as date_cls
+
+    from gbpjpy_bot.data.resample import resample_ohlcv
+
+    frame = _ny_cash_day(style="breakout_only")
+    rb = apply_range_preset(base_cfg, "ny_retest").range_breakout
+    m5 = resample_ohlcv(frame, "M5")
+    signal = scan_day_session(
+        frame,
+        m5,
+        None,
+        date_cls(2024, 2, 6),
+        rb.sessions["ny_cash_15"],
+        rb,
+        pip_size=base_cfg.instrument.pip_size,
+        point_size=base_cfg.instrument.point_size,
+        simulated_spread_pips=base_cfg.csv_data.simulated_spread_pips,
+    )
+    assert signal is None
+
+
+def test_ny_lab_combined_row_uses_london_trend_and_best_ny(base_cfg, tmp_path) -> None:
+    """Combined report row appears when NY presets run; hold-out never scanned."""
+    frame = _london_breakout_day()
+    # Pad enough that London trend can run; NY cash window on this frame has no range bars → 0 NY trades.
+    result = run_range_breakout(
+        base_cfg,
+        frame,
+        ["ny_open_range_15", "ny_open_range_15_rr_1_0"],
+        jobs=1,
+        batch_size=3,
+        use_cache=False,
+        cache_dir=tmp_path / "cache",
+        results_dir=tmp_path / "results",
+    )
+    assert "FIRST 70%" in result.text
+    assert "LAST 30%" not in result.text
+    assert "trend_m15_ema50" in result.runs
+    assert any(name.startswith("london_trend+") for name in result.runs)
+    assert "combined:" in result.text
