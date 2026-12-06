@@ -185,7 +185,8 @@ class DemoDayState:
     open_direction: str = ""
     open_lot: float = 0.0
     open_time: str = ""  # ISO UTC of fill — for duration in close Telegram
-    last_m15_close: str = ""
+    last_entry_bar_close: str = ""
+    """Gate key: close-time value of the last processed entry-timeframe (M5) bar."""
     # Persisted across Israel day rolls and restarts — never re-book these tickets.
     booked_close_tickets: list[int] = field(default_factory=list)
     # Planned risk / levels keyed by ticket str — survives restart for correct R.
@@ -424,6 +425,10 @@ class DemoRunner:
                 filtered["ticket_risk_usd"] = {str(k): float(v) for k, v in filtered["ticket_risk_usd"].items()}
             if "ticket_meta" in filtered and isinstance(filtered["ticket_meta"], dict):
                 filtered["ticket_meta"] = {str(k): dict(v) for k, v in filtered["ticket_meta"].items()}
+            # Migrate pre-M5-gate state field.
+            if "last_entry_bar_close" not in filtered and "last_m15_close" in payload:
+                filtered["last_entry_bar_close"] = str(payload.get("last_m15_close") or "")
+            filtered.pop("last_m15_close", None)
             self.state = DemoDayState(**filtered)
         except (ValueError, TypeError, KeyError):
             logger.warning("demo-run state file unreadable; starting fresh")
@@ -514,7 +519,7 @@ class DemoRunner:
             "open_direction": self.state.open_direction,
             "open_lot": self.state.open_lot,
             "open_time": self.state.open_time,
-            "last_m15_close": self.state.last_m15_close,
+            "last_entry_bar_close": self.state.last_entry_bar_close,
             "ticket_risk_usd": dict(self.state.ticket_risk_usd),
             "ticket_meta": {k: dict(v) for k, v in self.state.ticket_meta.items()},
             "lifetime_closes": self.state.lifetime_closes,
@@ -763,12 +768,29 @@ class DemoRunner:
         self.state.open_time = ""
 
     # ---------------------------------------------------------------- signals (backtest path)
-    def _in_london_window(self, now: pd.Timestamp) -> bool:
+    def _session_day_utc_bounds(self, now: pd.Timestamp, start_clock, end_clock) -> tuple[pd.Timestamp, pd.Timestamp]:
         day = now.tz_convert(self.israel).date()
         zone = get_zoneinfo(self._session.timezone or self._rb.timezone)
-        open_at = pd.Timestamp(datetime.combine(day, self._session.range_start), tz=zone).tz_convert("UTC")
-        close_at = pd.Timestamp(datetime.combine(day, self._session.close_at), tz=zone).tz_convert("UTC")
+        start = pd.Timestamp(datetime.combine(day, start_clock), tz=zone).tz_convert("UTC")
+        end = pd.Timestamp(datetime.combine(day, end_clock), tz=zone).tz_convert("UTC")
+        return start, end
+
+    def _in_london_window(self, now: pd.Timestamp) -> bool:
+        open_at, close_at = self._session_day_utc_bounds(now, self._session.range_start, self._session.close_at)
         return open_at <= now <= close_at
+
+    def _in_entry_window(self, now: pd.Timestamp) -> bool:
+        """True during the session's entry clock window (Israel/session calendar day)."""
+        start, end = self._session_day_utc_bounds(now, self._session.entry_start, self._session.entry_end)
+        return start <= now <= end
+
+    def _signal_age(self, signal: RangeBreakoutSignal, now: pd.Timestamp) -> pd.Timedelta:
+        return pd.Timestamp(now) - pd.Timestamp(signal.signal_time)
+
+    def _signal_is_stale(self, signal: RangeBreakoutSignal, now: pd.Timestamp) -> bool:
+        """Stale when older than one entry-timeframe bar relative to ``now``."""
+        max_age = timeframe_delta(self._rb.entry_timeframe)
+        return self._signal_age(signal, now) > max_age
 
     def _track_session(self, now: pd.Timestamp) -> None:
         # Session boundaries are logged only (no Telegram).
@@ -1133,11 +1155,47 @@ class DemoRunner:
             self.log.write(now, "no_entry", reason="position already open (magic)", balance=balance, dry_run=self.dry_run)
             return
         signal, reason = self._evaluate_signal(m1, now)
+        # Dry-run audit: one line per newly closed entry bar while inside the entry window.
+        if self.dry_run and self._in_entry_window(now):
+            if signal is None:
+                self.log.write(now, "m5_check", reason="checked, no signal", balance=balance, dry_run=True)
+            else:
+                self.log.write(
+                    now,
+                    "m5_check",
+                    reason=(
+                        f"signal {signal.direction} entry={signal.entry:.5f} "
+                        f"sl={signal.sl:.5f} tp={signal.tp:.5f} "
+                        f"signal_time={signal.signal_time.isoformat()}"
+                    ),
+                    direction=signal.direction,
+                    price=float(signal.entry),
+                    planned_entry=float(signal.entry),
+                    sl=signal.sl,
+                    tp=signal.tp,
+                    balance=balance,
+                    dry_run=True,
+                )
         if signal is None:
             if reason.startswith("outside_window"):
                 self._skip(now, "outside_window", reason.split(":", 1)[-1].strip(), balance=balance)
             else:
                 self.log.write(now, "no_signal", reason=reason, balance=balance, dry_run=self.dry_run)
+            return
+        if self._signal_is_stale(signal, now):
+            age = self._signal_age(signal, now)
+            max_age = timeframe_delta(self._rb.entry_timeframe)
+            self._skip(
+                now,
+                "stale signal",
+                f"age={age.total_seconds():.0f}s (max {max_age.total_seconds():.0f}s)",
+                direction=signal.direction,
+                price=float(signal.entry),
+                planned_entry=float(signal.entry),
+                sl=signal.sl,
+                tp=signal.tp,
+                balance=balance,
+            )
             return
         key = signal_key(signal)
         if key in self.state.traded_signal_keys:
@@ -1196,8 +1254,8 @@ class DemoRunner:
                 return
             if attempt < max_attempts:
                 time.sleep(ORDER_RETRY_SLEEP_S)
-        # Retries exhausted without a fill — leave signal unmarked so a later M15 can re-evaluate;
-        # this M15 bar's gate is still advanced by the caller.
+        # Retries exhausted without a fill — leave signal unmarked so a later entry bar can re-evaluate;
+        # this entry-timeframe bar's gate is still advanced by the caller.
         self.log.write(now, "order_give_up", reason=f"rejected after {max_attempts} attempts", dry_run=self.dry_run)
         self._notify(
             msg_order_not_placed(
@@ -1316,21 +1374,23 @@ class DemoRunner:
                         self.log.write(now, "no_signal", reason="missing M1 candles", balance=info.balance, dry_run=self.dry_run)
                         time.sleep(self.demo.poll_interval_seconds)
                         continue
-                    m15 = resample_ohlcv(m1, self._rb.trend_filter.timeframe)
-                    if m15.empty:
+                    # Evaluate on each newly closed entry-timeframe bar (M5), matching the backtest.
+                    entry_tf = self._rb.entry_timeframe
+                    entry_bars = resample_ohlcv(m1, entry_tf)
+                    if entry_bars.empty:
                         time.sleep(self.demo.poll_interval_seconds)
                         continue
-                    last_open = m15.index[-1]
-                    last_close = last_open + timeframe_delta(self._rb.trend_filter.timeframe)
+                    last_open = entry_bars.index[-1]
+                    last_close = last_open + timeframe_delta(entry_tf)
                     last_key = str(last_close.value)
-                    if last_key != self.state.last_m15_close and last_close <= now:
+                    if last_key != self.state.last_entry_bar_close and last_close <= now:
                         if not positions:
                             spec = self.broker.symbol_spec(self.symbol)
                             self._maybe_enter(now, m1, info.balance, spec)
                         else:
                             self.log.write(now, "no_entry", reason="open position — skip new signal", dry_run=self.dry_run)
-                        # Advance the M15 gate only after entry attempts for this bar finish.
-                        self.state.last_m15_close = last_key
+                        # Advance the entry-bar gate only after attempts for this bar finish.
+                        self.state.last_entry_bar_close = last_key
                         self._save_state()
                     time.sleep(self.demo.poll_interval_seconds)
                 except NotDemoAccountError:

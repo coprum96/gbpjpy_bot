@@ -286,8 +286,9 @@ Behaviour:
 * **Hard DEMO guard** — on start (and before every order) `account_info().trade_mode` must be DEMO; otherwise the
   process exits and never calls `order_send` on a real account.
 * **Lock file** `logs/demo_run.lock` — a second `demo-run` refuses to start.
-* **Signals** — same `scan_day_session` path as the range-breakout lab; evaluated on each newly closed M15 candle;
-  at most one position per signal; open positions are detected by magic `20260606` so a restart does not duplicate.
+* **Signals** — same `scan_day_session` path as the range-breakout lab; evaluated on each newly closed **M5**
+  (entry timeframe) candle, matching the backtest; signals older than one M5 bar are skipped as stale; at most one
+  position per signal; open positions are detected by magic `20260606` so a restart does not duplicate.
 * **Sizing** — `0.5%` of balance ≈ 1R; lot from tick value / tick size, rounded down to volume step, clamped to min/max.
   SL/TP from the preset; comment `bot_trend_m15_ema50`.
 * **Kill-switch** — max 6 trades/day, max 4 consecutive losses, max −5R daily; then no new entries until the next
