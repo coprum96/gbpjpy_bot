@@ -289,19 +289,21 @@ def _session_stats(trades: Sequence[Trade], z: float = 1.96) -> dict[str, float]
 def _run_preset(
     cfg: Config,
     m1: pd.DataFrame,
-    end: pd.Timestamp,
+    end: Optional[pd.Timestamp],
     weeks: float,
     *,
     cache_dir: Path,
     use_cache: bool,
+    start: Optional[pd.Timestamp] = None,
 ) -> tuple[list[RangeBreakoutSignal], list[Trade], bool, float]:
     rb = cfg.range_breakout
-    key = scan_cache_key(rb, m1, end)
-    cache_path = cache_dir / f"{key}.pkl"
+    # Cache is only for the first-part lab (end set, start None).
+    key = scan_cache_key(rb, m1, end) if (use_cache and end is not None and start is None) else ""
+    cache_path = cache_dir / f"{key}.pkl" if key else cache_dir / "_unused.pkl"
     started = time.monotonic()
     cached = False
     signals: list[RangeBreakoutSignal]
-    if use_cache and cache_path.is_file():
+    if use_cache and key and cache_path.is_file():
         with cache_path.open("rb") as handle:
             signals = pickle.load(handle)
         cached = True
@@ -313,9 +315,10 @@ def _run_preset(
             point_size=cfg.instrument.point_size,
             simulated_spread_pips=cfg.csv_data.simulated_spread_pips,
             trading_weekdays=set(cfg.session.trading_days),
+            start=start,
             end=end,
         )
-        if use_cache:
+        if use_cache and key:
             cache_dir.mkdir(parents=True, exist_ok=True)
             tmp = cache_path.with_suffix(".tmp")
             with tmp.open("wb") as handle:
@@ -578,12 +581,281 @@ def _parallel_preset_job(
     )
 
 
+
+
+# ------------------------------------------------------------------------------------------------- one-shot hold-out
+HOLDOUT_LOCK_NAME = "holdout_lock.json"
+HOLDOUT_PRESET = "trend_m15_ema50"
+
+
+class HoldoutLockError(RuntimeError):
+    """Raised when the one-shot hold-out lock already exists (no bypass)."""
+
+
+def holdout_lock_path(results_dir: Path) -> Path:
+    return results_dir / HOLDOUT_LOCK_NAME
+
+
+def config_hash(cfg: Config) -> str:
+    """Hash of the applied range-breakout settings (presets map excluded)."""
+    return hashlib.sha256(_rb_signature(cfg.range_breakout).encode()).hexdigest()[:32]
+
+
+def data_fingerprint_full(m1: pd.DataFrame, boundary: pd.Timestamp) -> str:
+    """Fingerprint of the whole export plus the study split boundary."""
+    return _data_fingerprint(m1, boundary)
+
+
+def write_holdout_lock(
+    results_dir: Path,
+    *,
+    preset: str,
+    config_hash_value: str,
+    data_fingerprint: str,
+    timestamp: Optional[str] = None,
+) -> Path:
+    """Create the one-shot lock. Raises :class:`HoldoutLockError` if it already exists."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    path = holdout_lock_path(results_dir)
+    if path.is_file():
+        raise HoldoutLockError(
+            f"hold-out already used: {path} exists. "
+            "The one-shot lock refuses a second run (no bypass flag)."
+        )
+    payload = {
+        "preset": preset,
+        "config_hash": config_hash_value,
+        "data_fingerprint": data_fingerprint,
+        "timestamp": timestamp or pd.Timestamp.now(tz="UTC").isoformat(),
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _period_stats(trades: Sequence[Trade], weeks: float, z: float) -> dict[str, float]:
+    stats = r_stats(trades, z)
+    return {
+        "trades": float(stats.trades),
+        "trades_per_week": stats.trades / weeks if weeks > 0 else 0.0,
+        "win_rate": stats.win_rate,
+        "avg_r": stats.avg_r,
+        "total_r": stats.total_r if stats.trades else 0.0,
+        "max_dd_r": stats.max_dd_r if stats.trades else 0.0,
+    }
+
+
+def _monthly_total_r(trades: Sequence[Trade], timezone: str) -> list[tuple[str, float]]:
+    """Israel calendar months of the exit → sum of R (hold-out months only)."""
+    if not trades:
+        return []
+    zone = get_zoneinfo(timezone)
+    frame = pd.DataFrame(
+        {
+            "month": [t.exit_time.tz_convert(zone).strftime("%Y-%m") for t in trades],
+            "r": [t.r_multiple for t in trades],
+        }
+    )
+    grouped = frame.groupby("month", sort=True)["r"].sum()
+    return [(str(month), float(total)) for month, total in grouped.items()]
+
+
+def _fmt_stat(value: float, digits: int = 3, signed: bool = False) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "-"
+    return f"{value:+.{digits}f}" if signed else f"{value:.{digits}f}"
+
+
+@dataclass
+class HoldoutResult:
+    """One-shot hold-out evaluation of a frozen range-breakout preset."""
+
+    text: str
+    preset: str
+    boundary: pd.Timestamp
+    first: dict[str, float]
+    last: dict[str, float]
+    monthly_r: list[tuple[str, float]]
+    lock_path: Path
+    results_path: Path
+    first_trades: tuple[Trade, ...]
+    last_trades: tuple[Trade, ...]
+
+
+def run_range_breakout_holdout(
+    cfg: Config,
+    m1: pd.DataFrame,
+    preset: str = HOLDOUT_PRESET,
+    *,
+    notes: Sequence[str] = (),
+    results_dir: Optional[Path] = None,
+    progress: Optional[Callable[[str], None]] = None,
+) -> HoldoutResult:
+    """Evaluate one frozen preset on the LAST 30%, compare with the first 70%, one-shot lock.
+
+    Writes ``results/holdout_lock.json`` before running; refuses if the lock already exists.
+    There is no flag that bypasses the lock. No live path; DEMO guard unchanged.
+    """
+    say = progress or (lambda _msg: None)
+    if preset not in cfg.range_breakout.presets:
+        raise ValueError(f"unknown range-breakout preset {preset!r}")
+    if results_dir is None:
+        results_dir = cfg.root / cfg.range_breakout.results_dir
+
+    variant = apply_range_preset(cfg, preset)
+    boundary = split_boundary(m1, cfg)
+    first_end = boundary - pd.Timedelta(nanoseconds=1)
+    last_start = boundary
+    first_weeks = (boundary - m1.index[0]) / pd.Timedelta(days=7)
+    last_weeks = (m1.index[-1] - boundary) / pd.Timedelta(days=7)
+    israel = get_zoneinfo(cfg.session.timezone)
+    z = cfg.study.statistics.confidence_z
+    minimum = cfg.backtest.min_trades_for_confidence
+
+    cfg_hash = config_hash(variant)
+    data_fp = data_fingerprint_full(m1, boundary)
+    lock_path = write_holdout_lock(
+        results_dir,
+        preset=preset,
+        config_hash_value=cfg_hash,
+        data_fingerprint=data_fp,
+    )
+    say(f"wrote one-shot lock {lock_path}")
+
+    cache_dir = cfg.root / cfg.range_breakout.cache_dir
+    say(f"running frozen preset '{preset}' on the FIRST {cfg.study.split.first_fraction * 100:.0f}% (comparison only) ...")
+    _sig_f, first_trades, _, _ = _run_preset(
+        variant, m1, first_end, first_weeks, cache_dir=cache_dir, use_cache=False, start=None
+    )
+    say(f"running frozen preset '{preset}' on the LAST {(1 - cfg.study.split.first_fraction) * 100:.0f}% (hold-out) ...")
+    _sig_l, last_trades, _, _ = _run_preset(
+        variant, m1, None, last_weeks, cache_dir=cache_dir, use_cache=False, start=last_start
+    )
+
+    first = _period_stats(first_trades, first_weeks, z)
+    last = _period_stats(last_trades, last_weeks, z)
+    monthly = _monthly_total_r(last_trades, cfg.session.timezone)
+
+    # CSV: summary rows + monthly hold-out rows
+    rows: list[dict[str, object]] = []
+    for label, stats, weeks in (("first_70", first, first_weeks), ("last_30", last, last_weeks)):
+        rows.append(
+            {
+                "row": label,
+                "preset": preset,
+                "trades": int(stats["trades"]),
+                "trades_per_week": round(stats["trades_per_week"], 4),
+                "win_rate_pct": None if math.isnan(stats["win_rate"]) else round(stats["win_rate"], 2),
+                "avg_r": None if math.isnan(stats["avg_r"]) else round(stats["avg_r"], 4),
+                "total_r": round(stats["total_r"], 4),
+                "max_dd_r": round(stats["max_dd_r"], 4),
+                "weeks": round(weeks, 4),
+                "month": "",
+            }
+        )
+    for month, total in monthly:
+        rows.append(
+            {
+                "row": "holdout_month",
+                "preset": preset,
+                "trades": "",
+                "trades_per_week": "",
+                "win_rate_pct": "",
+                "avg_r": "",
+                "total_r": round(total, 4),
+                "max_dd_r": "",
+                "weeks": "",
+                "month": month,
+            }
+        )
+    results_path = results_dir / f"holdout_{preset}.csv"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(results_path, index=False)
+
+    avg_pos = (not math.isnan(last["avg_r"])) and last["avg_r"] > 0
+    enough = last["trades"] >= minimum
+    lines = list(notes)
+    lines.append(
+        f"RANGE-BREAKOUT HOLD-OUT (one-shot) preset={preset}: split at Israel midnight "
+        f"{boundary.tz_convert(israel):%Y-%m-%d}; costs = SPREAD + safety margin + commission; no live path"
+    )
+    lines.append(f"lock: {lock_path} (config_hash={cfg_hash}, data_fingerprint={data_fp})")
+    lines.append("")
+    header = ["period", "trades", "trades/week", "win%", "avg R", "total R", "max DD R"]
+    grid = [
+        [
+            f"FIRST {cfg.study.split.first_fraction * 100:.0f}%",
+            str(int(first["trades"])),
+            f"{first['trades_per_week']:.2f}",
+            _fmt_stat(first["win_rate"], 1),
+            _fmt_stat(first["avg_r"], 3, signed=True),
+            _fmt_stat(first["total_r"], 2, signed=True),
+            _fmt_stat(first["max_dd_r"], 2),
+        ],
+        [
+            f"LAST {(1 - cfg.study.split.first_fraction) * 100:.0f}% (hold-out)",
+            str(int(last["trades"])),
+            f"{last['trades_per_week']:.2f}",
+            _fmt_stat(last["win_rate"], 1),
+            _fmt_stat(last["avg_r"], 3, signed=True),
+            _fmt_stat(last["total_r"], 2, signed=True),
+            _fmt_stat(last["max_dd_r"], 2),
+        ],
+    ]
+    widths = [max(len(r[c]) for r in [header] + grid) for c in range(len(header))]
+
+    def fmt(values: list[str]) -> str:
+        return "  ".join(v.ljust(w) if i == 0 else v.rjust(w) for i, (v, w) in enumerate(zip(values, widths)))
+
+    lines += [fmt(header), "  ".join("-" * w for w in widths)]
+    lines += [fmt(row) for row in grid]
+    lines += ["", "HOLD-OUT total R by Israel exit month:"]
+    if not monthly:
+        lines.append("  (no trades)")
+    else:
+        for month, total in monthly:
+            lines.append(f"  {month}  {_fmt_stat(total, 2, signed=True)} R")
+    lines.append("")
+    lines.append(
+        f"Hold-out average R is {'POSITIVE' if avg_pos else 'NOT positive'} "
+        f"({_fmt_stat(last['avg_r'], 3, signed=True)})."
+    )
+    lines.append(
+        f"Hold-out trade count is {'at least' if enough else 'BELOW'} {minimum} "
+        f"({int(last['trades'])} trades)."
+    )
+    lines.append(f"Wrote {results_path}")
+    lines.append("The DEMO guard is unchanged; this command never places orders.")
+    return HoldoutResult(
+        "\n".join(lines),
+        preset,
+        boundary,
+        first,
+        last,
+        monthly,
+        lock_path,
+        results_path,
+        tuple(first_trades),
+        tuple(last_trades),
+    )
+
+
 __all__ = [
+    "HOLDOUT_LOCK_NAME",
+    "HOLDOUT_PRESET",
+    "HoldoutLockError",
+    "HoldoutResult",
     "RangeBreakoutResult",
     "RangeBreakoutRun",
     "apply_range_preset",
+    "config_hash",
+    "data_fingerprint_full",
+    "holdout_lock_path",
     "range_preset_names",
     "render_range_preset_diff",
     "run_range_breakout",
+    "run_range_breakout_holdout",
     "simulate_market_position",
+    "write_holdout_lock",
 ]

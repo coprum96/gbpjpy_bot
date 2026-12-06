@@ -200,6 +200,7 @@ shared via memmap, one view per worker); `--batch-size` (default 3) prints and w
 Second lab strategy (does not change the engulfing rules): Asian / London / New York range breakout on M1/M5, first 70% only.
 Presets `base`, `rr_1_0`, `rr_2_0`, `window_08_09`, `window_06_09`, `trend_m15_ema50`, `asian`, `london`, `new_york`, `multi_session`.
 Same progress / scan cache / batch CSV style as `quick-count` (`results/range_breakout_YYYYMMDD.csv`). No live path; DEMO guard unchanged.
+One-shot hold-out: `range-breakout --holdout --preset trend_m15_ema50` runs the frozen preset on the LAST 30% only, writes `results/holdout_lock.json` (refuses a second run; no bypass) and `results/holdout_trend_m15_ema50.csv`.
 
 ### `funnel --presets`
 

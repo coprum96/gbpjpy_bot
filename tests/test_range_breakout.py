@@ -168,3 +168,39 @@ def test_demo_guard_untouched_by_range_breakout() -> None:
     assert mt5_broker.DEMO_TRADE_MODE == 0
     source = inspect.getsource(mt5_broker.MT5Broker._require_demo)
     assert "cfg" not in source and "config" not in source
+
+
+def test_holdout_lock_refuses_a_second_run(base_cfg, tmp_path) -> None:
+    from gbpjpy_bot.backtest.range_breakout_study import HoldoutLockError, run_range_breakout_holdout, write_holdout_lock
+
+    frame = _london_breakout_day()
+    results = tmp_path / "results"
+    write_holdout_lock(results, preset="trend_m15_ema50", config_hash_value="abc", data_fingerprint="def")
+    with pytest.raises(HoldoutLockError, match="hold-out already used"):
+        run_range_breakout_holdout(base_cfg, frame, "trend_m15_ema50", results_dir=results)
+    # and a completed first run locks out the next
+    results2 = tmp_path / "results2"
+    first = run_range_breakout_holdout(base_cfg, frame, "trend_m15_ema50", results_dir=results2)
+    assert first.lock_path.is_file()
+    assert first.results_path.name == "holdout_trend_m15_ema50.csv"
+    assert first.results_path.is_file()
+    with pytest.raises(HoldoutLockError):
+        run_range_breakout_holdout(base_cfg, frame, "trend_m15_ema50", results_dir=results2)
+
+
+def test_holdout_slice_does_not_overlap_first_70(base_cfg, tmp_path) -> None:
+    from gbpjpy_bot.backtest.range_breakout_study import run_range_breakout_holdout
+    from gbpjpy_bot.backtest.study import split_boundary
+
+    frame = _london_breakout_day()
+    boundary = split_boundary(frame, base_cfg)
+    result = run_range_breakout_holdout(
+        base_cfg, frame, "trend_m15_ema50", results_dir=tmp_path / "results"
+    )
+    for trade in result.first_trades:
+        assert trade.signal_time < boundary, trade.signal_time
+    for trade in result.last_trades:
+        assert trade.signal_time >= boundary, trade.signal_time
+    assert "LAST 30%" in result.text or "hold-out" in result.text.lower()
+    assert "POSITIVE" in result.text or "NOT positive" in result.text
+    assert "at least 30" in result.text or "BELOW 30" in result.text
