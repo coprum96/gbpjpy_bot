@@ -12,6 +12,7 @@ Commands (this step)::
     python -m gbpjpy_bot --preset demo_lab paper           # any command can run under a preset
     python -m gbpjpy_bot quick-count --presets main [--jobs N] [--batch-size 3]   # FIRST 70% only; progress + scan cache + batch CSV
     python -m gbpjpy_bot funnel --presets main             # instants / setups reaching each step, per preset (first 70%)
+    python -m gbpjpy_bot range-breakout [--presets ...]    # London/Asian/NY range-breakout lab on the FIRST 70% only
     python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
     python -m gbpjpy_bot demo-live                         # live engine on an MT5 DEMO account (Windows)
@@ -111,6 +112,16 @@ def build_parser() -> argparse.ArgumentParser:
     quick.add_argument("--batch-size", type=int, default=3, help="presets per batch; each batch is printed and written to results/ before the next (default 3)")
     quick.add_argument("--no-cache", action="store_true", help="do not read or write the scan cache under cache/quick_count/")
     quick.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
+
+    rb = sub.add_parser("range-breakout", help="range-breakout lab on the FIRST 70%% only (Asian / London / New York; demo-only, no live path)")
+    rb.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    rb.add_argument("--presets", "--preset", nargs="+", default=None, metavar="PRESET", dest="presets",
+                    help="range-breakout presets (default: all). Use 'list' to print what each changes against base.")
+    rb.add_argument("--period", choices=("first",), default="first", help="only 'first' exists: the last 30%% is never scanned here")
+    rb.add_argument("--jobs", type=int, default=1, help="presets to run in parallel processes (default 1)")
+    rb.add_argument("--batch-size", type=int, default=3, help="presets per batch; each batch is printed and written to results/ (default 3)")
+    rb.add_argument("--no-cache", action="store_true", help="do not read or write cache/range_breakout/")
+    rb.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
 
     cmp_presets = sub.add_parser("compare-presets", help="study for several presets side by side (same data, same 70/30 split)")
     cmp_presets.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
@@ -335,6 +346,61 @@ def _cmd_quick_count(cfg: Config, args: argparse.Namespace, *, active: str) -> i
     return EXIT_OK
 
 
+def _expand_range_presets(cfg: Config, names: Sequence[str]) -> list[str]:
+    from gbpjpy_bot.backtest.range_breakout_study import range_preset_names
+
+    out: list[str] = []
+    for name in names:
+        if name == "all":
+            out += range_preset_names(cfg)
+        elif name in cfg.range_breakout.presets:
+            out.append(name)
+        else:
+            raise ValueError(
+                f"unknown range-breakout preset '{name}'; available: {', '.join(range_preset_names(cfg))} (or 'all')"
+            )
+    return list(dict.fromkeys(out))
+
+
+def _cmd_range_breakout(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.range_breakout_study import render_range_preset_diff, run_range_breakout
+
+    if args.presets == ["list"]:
+        print(render_range_preset_diff(cfg))
+        return EXIT_OK
+    names = _expand_range_presets(cfg, args.presets) if args.presets else list(cfg.range_breakout.presets)
+    # keep base first
+    from gbpjpy_bot.backtest.range_breakout_study import range_preset_names
+
+    order = [n for n in range_preset_names(cfg) if n in names] + [n for n in names if n not in range_preset_names(cfg)]
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+
+    def say(message: str) -> None:
+        print(f"  {message}", file=sys.stderr)
+
+    print("\nRange-breakout lab on the first part of the split (hold-out untouched; no live orders) ...", file=sys.stderr)
+    result = run_range_breakout(
+        cfg,
+        m1,
+        order,
+        notes=notes,
+        jobs=args.jobs,
+        batch_size=args.batch_size,
+        cache_dir=cfg.root / cfg.range_breakout.cache_dir,
+        results_dir=cfg.root / cfg.range_breakout.results_dir,
+        use_cache=not args.no_cache,
+        progress=say,
+    )
+    print()
+    print(result.text)
+    if result.results_path is not None:
+        print(f"\nWrote {result.results_path}", file=sys.stderr)
+    return EXIT_OK
+
+
 def _cmd_funnel_presets(cfg: Config, args: argparse.Namespace) -> int:
     from gbpjpy_bot.backtest.funnel import run_funnel_presets, write_preset_funnel_outputs
 
@@ -480,7 +546,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
-        if args.command in ("presets", "compare-presets") or getattr(args, "presets", None):
+        if args.command in ("presets", "compare-presets", "range-breakout") or getattr(args, "presets", None):
             if args.preset != "strict":
                 print("note: --preset is ignored by this command (it always starts from strict)", file=sys.stderr)
         elif args.preset != "strict":
@@ -509,6 +575,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_funnel(cfg, args)
         if args.command == "quick-count":
             return _cmd_quick_count(cfg, args, active=args.preset)
+        if args.command == "range-breakout":
+            return _cmd_range_breakout(cfg, args)
         if args.command == "paper":
             return _cmd_paper(cfg, args)
         if args.command == "demo-live":

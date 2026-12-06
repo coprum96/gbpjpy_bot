@@ -322,6 +322,83 @@ study:
     plausible_median_m1_range_pips: [1.0, 30.0]    # median M1 high-low range in pips
 
 # ----------------------------------------------------------------------------------------------------------------
+# RANGE BREAKOUT LAB (`python -m gbpjpy_bot range-breakout`): a second, simple strategy on the FIRST 70% only.
+# Separate from the engulfing checklist. Demo-only guard is unchanged (hard-coded in the broker; no live path here).
+# Clocks are in session.timezone (Asia/Jerusalem), DST-aware. Costs = study net model (SPREAD + safety margin + commission).
+range_breakout:
+  timezone: "Asia/Jerusalem"          # same zone as the rest of the study (DST-aware)
+  entry_timeframe: "M5"               # breakout confirmed by this candle's close
+  min_range_pips: 10.0
+  max_range_pips: 60.0
+  max_sl_pips: 30.0                   # stop = opposite side of the range, capped at this
+  fixed_r: 1.5                        # take-profit distance = fixed_r x stop distance
+  max_trades_per_day: 1               # hard day cap (multi_session raises this to 3)
+  max_trades_per_session: 1           # one breakout per session per day
+  sessions_enabled: ["london"]        # which sessions the active preset trades
+  sessions:
+    asian:
+      name: asian
+      range_start: "00:00"
+      range_end: "03:00"
+      entry_start: "03:00"
+      entry_end: "07:00"
+      close_at: "12:00"
+    london:
+      name: london
+      range_start: "07:00"
+      range_end: "09:00"
+      entry_start: "09:00"
+      entry_end: "12:00"
+      close_at: "16:00"
+    new_york:
+      name: new_york
+      range_start: "13:00"
+      range_end: "15:30"
+      entry_start: "15:30"
+      entry_end: "19:00"
+      close_at: "22:00"
+  trend_filter:
+    enabled: false
+    timeframe: "M15"
+    ema_period: 50
+  cache_dir: "cache/range_breakout"
+  results_dir: "results"
+  presets:
+    base:
+      description: "London range 07:00-09:00 Israel, entry 09:00-12:00, TP 1.5R, no trend filter."
+      overrides: {}
+    rr_1_0:
+      description: "base with take-profit at 1.0R."
+      overrides: {"fixed_r": 1.0}
+    rr_2_0:
+      description: "base with take-profit at 2.0R."
+      overrides: {"fixed_r": 2.0}
+    window_08_09:
+      description: "London range narrowed to 08:00-09:00 Israel."
+      overrides: {"sessions.london.range_start": "08:00"}
+    window_06_09:
+      description: "London range widened to 06:00-09:00 Israel."
+      overrides: {"sessions.london.range_start": "06:00"}
+    trend_m15_ema50:
+      description: "base plus M15 EMA(50) slope filter (long only if rising, short only if falling)."
+      overrides: {"trend_filter.enabled": true}
+    asian:
+      description: "Asian session only: range 00:00-03:00, entry 03:00-07:00 Israel."
+      overrides: {"sessions_enabled": ["asian"]}
+    london:
+      description: "London session only (same clocks as base)."
+      overrides: {"sessions_enabled": ["london"]}
+    new_york:
+      description: "New York session only: range 13:00-15:30, entry 15:30-19:00 Israel."
+      overrides: {"sessions_enabled": ["new_york"]}
+    multi_session:
+      description: "Asian + London + New York; one trade per session per day (up to 3)."
+      overrides:
+        "sessions_enabled": ["asian", "london", "new_york"]
+        "max_trades_per_day": 3
+        "max_trades_per_session": 1
+
+# ----------------------------------------------------------------------------------------------------------------
 # PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`
 # (any command); `python -m gbpjpy_bot presets [--all]` prints exactly what each one changes against `strict`.
 #

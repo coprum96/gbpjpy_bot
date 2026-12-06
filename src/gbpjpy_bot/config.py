@@ -591,6 +591,82 @@ class PresetCfg(_Section):
     """``True`` = a single-relaxation experiment (not one of the four main presets); hidden from defaults."""
 
 
+
+class RangeBreakoutSessionCfg(_Section):
+    """One session's range / entry / forced-exit clocks (``session.timezone``, Israel by default)."""
+
+    name: str
+    range_start: time
+    range_end: time
+    entry_start: time
+    entry_end: time
+    close_at: time
+
+    @field_validator("range_start", "range_end", "entry_start", "entry_end", "close_at", mode="before")
+    @classmethod
+    def _parse(cls, v: Any) -> time:
+        return _parse_time_value(v)
+
+    @model_validator(mode="after")
+    def _order(self) -> "RangeBreakoutSessionCfg":
+        if self.range_start >= self.range_end:
+            raise ValueError(f"range_breakout session {self.name!r}: range_start must be before range_end")
+        if self.entry_start >= self.entry_end:
+            raise ValueError(f"range_breakout session {self.name!r}: entry_start must be before entry_end")
+        if self.range_end > self.entry_start:
+            raise ValueError(f"range_breakout session {self.name!r}: range must end at or before entry_start")
+        if self.entry_end > self.close_at:
+            raise ValueError(f"range_breakout session {self.name!r}: entry_end must be at or before close_at")
+        return self
+
+
+class RangeBreakoutTrendFilterCfg(_Section):
+    enabled: bool
+    timeframe: str
+    ema_period: int = Field(ge=2)
+
+
+class RangeBreakoutPresetCfg(_Section):
+    description: str
+    overrides: dict[str, Union[bool, int, float, str, list]] = Field(default_factory=dict)
+
+
+class RangeBreakoutCfg(_Section):
+    """London / Asian / New York range-breakout lab (separate from the engulfing checklist strategy)."""
+
+    timezone: str
+    entry_timeframe: str
+    min_range_pips: float = Field(gt=0)
+    max_range_pips: float = Field(gt=0)
+    max_sl_pips: float = Field(gt=0)
+    fixed_r: float = Field(gt=0)
+    max_trades_per_day: int = Field(ge=1)
+    max_trades_per_session: int = Field(ge=1)
+    sessions_enabled: list[str]
+    sessions: dict[str, RangeBreakoutSessionCfg]
+    trend_filter: RangeBreakoutTrendFilterCfg
+    presets: dict[str, RangeBreakoutPresetCfg]
+    cache_dir: str
+    results_dir: str
+
+    check_timezone = field_validator("timezone")(_v_tz)
+
+    @model_validator(mode="after")
+    def _sessions_exist(self) -> "RangeBreakoutCfg":
+        if self.min_range_pips >= self.max_range_pips:
+            raise ValueError("range_breakout.min_range_pips must be < max_range_pips")
+        if not self.sessions_enabled:
+            raise ValueError("range_breakout.sessions_enabled must list at least one session")
+        for name in self.sessions_enabled:
+            if name not in self.sessions:
+                raise ValueError(f"range_breakout.sessions_enabled has unknown session {name!r}")
+        if "base" not in self.presets:
+            raise ValueError("range_breakout.presets.base is required")
+        if self.presets["base"].overrides:
+            raise ValueError("range_breakout.presets.base must have no overrides")
+        return self
+
+
 class Config(_Section):
     """Root configuration object (one field per YAML section)."""
 
@@ -620,6 +696,7 @@ class Config(_Section):
     examples: ExamplesCfg
     backtest: BacktestCfg
     study: StudyCfg
+    range_breakout: RangeBreakoutCfg
     presets: dict[str, PresetCfg]
 
     _root: Path = PrivateAttr(default_factory=Path.cwd)

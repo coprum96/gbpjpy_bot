@@ -51,6 +51,7 @@ python -m gbpjpy_bot backtest [--mode windows|any_time|both] [--sweep] [--start 
 python -m gbpjpy_bot study [--csv file] [--check-data-only] [--accept-data-warnings] [--no-write]
 python -m gbpjpy_bot funnel [--csv file] [--period full|first|last] [--presets A B|main|all] [--accept-data-warnings] [--no-write]
 python -m gbpjpy_bot quick-count [--presets A B|main|all] [--period first] [--jobs N] [--batch-size 3] [--no-cache] [--csv file]
+python -m gbpjpy_bot range-breakout [--presets ...] [--jobs N] [--batch-size 3] [--no-cache]   # Asian/London/NY range-breakout, FIRST 70% only
 python -m gbpjpy_bot presets [--all]
 python -m gbpjpy_bot compare-presets [--only ...] [--jobs N]
 python -m gbpjpy_bot paper [--csv file] [--start "2024-01-16 11:00"] [--keep] [-q]
@@ -193,6 +194,12 @@ trades are flagged `*`: too few to conclude anything. Presets with identical che
 on-disk entry under `cache/quick_count/`). `--jobs N` spreads scan misses and presets inside a batch across processes (M1 is
 shared via memmap, one view per worker); `--batch-size` (default 3) prints and writes each batch right away to
 `results/quick_count_YYYYMMDD.csv`; `--no-cache` forces a fresh scan.
+
+### `range-breakout`
+
+Second lab strategy (does not change the engulfing rules): Asian / London / New York range breakout on M1/M5, first 70% only.
+Presets `base`, `rr_1_0`, `rr_2_0`, `window_08_09`, `window_06_09`, `trend_m15_ema50`, `asian`, `london`, `new_york`, `multi_session`.
+Same progress / scan cache / batch CSV style as `quick-count` (`results/range_breakout_YYYYMMDD.csv`). No live path; DEMO guard unchanged.
 
 ### `funnel --presets`
 
