@@ -269,10 +269,17 @@ python -m gbpjpy_bot demo-run --preset trend_m15_ema50
 python -m gbpjpy_bot demo-run --preset trend_m15_ema50 --dry-run
 # after some sessions:
 python -m gbpjpy_bot demo-report
+python -m gbpjpy_bot demo-report --weekly
+# optional Telegram smoke test (needs TELEGRAM_* in .env):
+python -m gbpjpy_bot notify-test
 ```
 
 If the terminal is already logged in, leave `MT5_LOGIN` / `MT5_PASSWORD` empty in `.env` so the bot attaches to that
 session; set `MT5_TERMINAL_PATH` if `initialize()` cannot find the terminal. Credentials are never printed.
+
+Optional Telegram: set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` only (never in `config.yaml`). Missing
+variables log a warning and trading continues. Notifications use a short timeout and a background retry; they never
+block or crash the trading loop. The bot token is masked if it appears in diagnostics.
 
 Behaviour:
 
@@ -283,10 +290,15 @@ Behaviour:
   at most one position per signal; open positions are detected by magic `20260606` so a restart does not duplicate.
 * **Sizing** — `0.5%` of balance ≈ 1R; lot from tick value / tick size, rounded down to volume step, clamped to min/max.
   SL/TP from the preset; comment `bot_trend_m15_ema50`.
-* **Kill-switch** — max 3 trades/day, max 3 consecutive losses, max −3R daily; then no new entries until the next
+* **Kill-switch** — max 6 trades/day, max 4 consecutive losses, max −5R daily; then no new entries until the next
   Israel calendar day.
-* **Logs** — every decision in `logs/demo_trades.csv` (Israel timestamps); daily summary under `logs/demo_daily/`.
-* **demo-report** — live closes vs hold-out reference (200 trades, avg +0.039R, win 45%).
+* **Logs** — every decision in `logs/demo_trades.csv` (Israel timestamps) including planned entry, fill, slippage
+  (pips), spread at entry, and skipped-signal reasons; daily summary under `logs/demo_daily/`. Nearby high-impact
+  news is tagged as a `news_label` only (no filtering).
+* **Monitoring** — heartbeat every 5 minutes with MT5 connection state; Telegram alert if MT5 stays disconnected
+  over 2 minutes or the bot crashes.
+* **demo-report** — live closes vs hold-out reference (200 trades, avg +0.039R, win 45%). `--weekly` adds last-7-day
+  stats, max drawdown in R, and an equity curve PNG (`logs/demo_equity.png`).
 
 **Disable Windows sleep and hibernate while the bot runs** (Settings > System > Power: "Screen and sleep" = Never
 for plugged-in PCs; `powercfg /change standby-timeout-ac 0` and `powercfg /hibernate off`). A sleeping PC stops

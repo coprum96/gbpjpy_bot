@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -15,6 +16,52 @@ from gbpjpy_bot.logging_setup import PACKAGE_LOGGER
 from gbpjpy_bot.models import CANDLE_COLUMNS
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_telegram(monkeypatch):
+    """Never load .env Telegram secrets or hit api.telegram.org during pytest.
+
+    Sets ``GBPJPY_BOT_TESTING=1``, clears credential env vars, swaps
+    :class:`TelegramNotifier` for a recording fake, and fails hard if any code
+    opens a real HTTP request to Telegram.
+    """
+    import gbpjpy_bot.live.telegram as tg
+
+    monkeypatch.setenv(tg.TESTING_ENV, "1")
+    monkeypatch.delenv(tg.ENV_TOKEN, raising=False)
+    monkeypatch.delenv(tg.ENV_CHAT, raising=False)
+
+    recorded: list[str] = []
+
+    class _FakeNotifier:
+        def __init__(self, cfg=None, *args, **kwargs) -> None:
+            self.cfg = cfg if cfg is not None else tg.TelegramConfig("", "")
+            self.messages = recorded
+
+        def notify(self, text: str) -> None:
+            recorded.append(text)
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(tg, "TelegramNotifier", _FakeNotifier)
+    # Also patch the import site used by DemoRunner.
+    monkeypatch.setattr("gbpjpy_bot.live.demo_run.TelegramNotifier", _FakeNotifier)
+
+    real_urlopen = urllib.request.urlopen
+
+    def _guarded_urlopen(req, *args, **kwargs):
+        url = getattr(req, "full_url", None) or getattr(req, "get_full_url", lambda: str(req))()
+        if "api.telegram.org" in str(url):
+            # Never include the token path in the assertion message.
+            raise AssertionError("real HTTP call to api.telegram.org is forbidden in tests")
+        return real_urlopen(req, *args, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _guarded_urlopen)
+    monkeypatch.setattr(tg.urllib.request, "urlopen", _guarded_urlopen)
+
+    yield {"messages": recorded}
 
 
 def make_candles(

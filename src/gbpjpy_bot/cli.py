@@ -20,6 +20,9 @@ Commands (this step)::
     python -m gbpjpy_bot demo-run --preset trend_m15_ema50  # DEMO live for frozen London range-breakout
     python -m gbpjpy_bot demo-run --preset trend_m15_ema50 --dry-run
     python -m gbpjpy_bot demo-report                       # demo-run CSV stats vs hold-out reference
+    python -m gbpjpy_bot demo-report --weekly              # last 7 days + equity PNG vs hold-out
+    python -m gbpjpy_bot notify-test                       # send a Telegram test message (env credentials)
+    python -m gbpjpy_bot notify-preview                    # send one PREVIEW sample of every Telegram event type
     python -m gbpjpy_bot check-config                      # config + MT5 server time vs UTC vs Asia/Jerusalem
 """
 
@@ -159,7 +162,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="log signals and sizing but never send orders",
     )
 
-    sub.add_parser("demo-report", help="print demo-run trade stats from logs/demo_trades.csv next to hold-out reference")
+    demo_report = sub.add_parser(
+        "demo-report",
+        help="print demo-run trade stats from logs/demo_trades.csv next to hold-out reference",
+    )
+    demo_report.add_argument(
+        "--weekly",
+        action="store_true",
+        help="last 7 days: trades, win rate, avg/total R, max DD R, equity curve PNG, vs hold-out",
+    )
+
+    sub.add_parser(
+        "notify-test",
+        help="send a Telegram test message using TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment",
+    )
+    sub.add_parser(
+        "notify-preview",
+        help="send one PREVIEW sample of every demo-run Telegram event type (Russian, Israel time; env credentials)",
+    )
 
     check = sub.add_parser("check-config", help="validate the config; on Windows also compare MT5 server time with UTC")
     check.add_argument("--offline", action="store_true", help="do not contact MT5 (print the computer's clocks only)")
@@ -605,8 +625,37 @@ def _cmd_demo_run(cfg: Config, args: argparse.Namespace) -> int:
 def _cmd_demo_report(cfg: Config, args: argparse.Namespace) -> int:
     from gbpjpy_bot.live.demo_report import format_demo_report
 
-    print(format_demo_report(cfg))
+    print(format_demo_report(cfg, weekly=bool(getattr(args, "weekly", False))))
     return EXIT_OK
+
+
+def _cmd_notify_test(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.live.telegram import notify_test
+
+    _load_env(cfg)  # python-dotenv loads project .env into os.environ; values are never printed
+    ok, detail = notify_test(timeout_seconds=float(cfg.demo_run.telegram_timeout_seconds))
+    # ``detail`` is only status / missing-var names / HTTP code — never the token.
+    if ok:
+        print(f"Telegram test message sent ({detail}).")
+        return EXIT_OK
+    print(f"error: Telegram notify-test failed: {detail}", file=sys.stderr)
+    return EXIT_ERROR
+
+
+def _cmd_notify_preview(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.live.telegram import notify_preview, preview_messages
+
+    _load_env(cfg)
+    ok, detail, sent = notify_preview(timeout_seconds=float(cfg.demo_run.telegram_timeout_seconds))
+    total = len(preview_messages())
+    if ok:
+        print(f"Telegram notify-preview sent {sent}/{total} samples ({detail}).")
+        return EXIT_OK
+    print(
+        f"error: Telegram notify-preview failed after {sent}/{total}: {detail}",
+        file=sys.stderr,
+    )
+    return EXIT_ERROR
 
 
 def _cmd_check_config(cfg: Config, args: argparse.Namespace) -> int:
@@ -659,10 +708,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
-        if args.command in ("presets", "compare-presets", "range-breakout", "demo-run", "demo-report") or getattr(
-            args, "presets", None
-        ):
-            if args.command not in ("demo-run", "demo-report") and args.preset != "strict":
+        if args.command in (
+            "presets",
+            "compare-presets",
+            "range-breakout",
+            "demo-run",
+            "demo-report",
+            "notify-test",
+            "notify-preview",
+        ) or getattr(args, "presets", None):
+            if args.command not in ("demo-run", "demo-report", "notify-test", "notify-preview") and args.preset != "strict":
                 print("note: --preset is ignored by this command (it always starts from strict)", file=sys.stderr)
         elif args.preset != "strict":
             from gbpjpy_bot.presets import apply_preset, preset_diff
@@ -700,6 +755,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_demo_run(cfg, args)
         if args.command == "demo-report":
             return _cmd_demo_report(cfg, args)
+        if args.command == "notify-test":
+            return _cmd_notify_test(cfg, args)
+        if args.command == "notify-preview":
+            return _cmd_notify_preview(cfg, args)
         if args.command == "check-config":
             return _cmd_check_config(cfg, args)
         if args.command == "make-sample":

@@ -99,12 +99,21 @@ def test_sl_pips_from_fill_uses_price_distance() -> None:
 
 def test_kill_switch_halts_after_max_consecutive_losses_and_daily_r(base_cfg, tmp_path) -> None:
     runner = _runner(base_cfg, tmp_path)
-    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=3, realized_r=-1.0, ended_reason="")
+    assert runner.demo.max_trades_per_day == 6
+    assert runner.demo.max_consecutive_losses == 4
+    assert runner.demo.max_daily_loss_r == 5.0
+    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=4, realized_r=-1.0, ended_reason="")
     assert runner._day_blocked() is not None
-    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=0, realized_r=-3.0, ended_reason="")
+    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=3, realized_r=-1.0, ended_reason="")
+    assert runner._day_blocked() is None
+    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=0, realized_r=-5.0, ended_reason="")
     assert "daily loss" in (runner._day_blocked() or "")
-    runner.state = DemoDayState(day="2024-02-06", trades=3, ended_reason="")
+    runner.state = DemoDayState(day="2024-02-06", consecutive_losses=0, realized_r=-4.9, ended_reason="")
+    assert runner._day_blocked() is None
+    runner.state = DemoDayState(day="2024-02-06", trades=6, ended_reason="")
     assert "trades today" in (runner._day_blocked() or "")
+    runner.state = DemoDayState(day="2024-02-06", trades=5, ended_reason="")
+    assert runner._day_blocked() is None
 
 
 def test_demo_report_prints_holdout_reference(base_cfg, tmp_path) -> None:
@@ -129,7 +138,11 @@ def test_config_loads_demo_run_section(base_cfg) -> None:
     assert base_cfg.demo_run.preset == "trend_m15_ema50"
     assert base_cfg.demo_run.magic_number == 20260606
     assert base_cfg.demo_run.comment == "bot_trend_m15_ema50"
-    assert base_cfg.demo_run.max_daily_loss_r == 3.0
+    assert base_cfg.demo_run.max_daily_loss_r == 5.0
+    assert base_cfg.demo_run.max_trades_per_day == 6
+    assert base_cfg.demo_run.max_consecutive_losses == 4
+    assert base_cfg.demo_run.disconnect_alert_minutes == 2.0
+    assert base_cfg.demo_run.news_label_minutes == 60
 
 
 def _runner(base_cfg, tmp_path) -> DemoRunner:

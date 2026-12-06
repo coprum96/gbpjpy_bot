@@ -109,3 +109,30 @@ def check_news_blackout(as_of: pd.Timestamp, calendar: NewsCalendar, cfg: NewsBl
                 f"(-{cfg.minutes_before}/+{cfg.minutes_after} min)",
             )
     return CheckResult(True, "no relevant news within the blackout window")
+
+
+def nearby_news_label(
+    as_of: pd.Timestamp,
+    calendar: NewsCalendar,
+    cfg: NewsBlackoutCfg,
+    *,
+    minutes: int,
+) -> str:
+    """Return a compact label of nearby high-impact news (log-only; never filters).
+
+    Empty string when disabled, calendar missing, or nothing is within ``minutes``.
+    """
+    if minutes <= 0 or calendar.error is not None or not calendar.events:
+        return ""
+    now = pd.Timestamp(as_of).tz_convert("UTC")
+    window = pd.Timedelta(minutes=minutes)
+    currencies = {c.upper() for c in cfg.currencies}
+    impacts = {i.lower() for i in cfg.impacts}
+    labels: list[str] = []
+    for event in calendar.events:
+        if event.currency not in currencies or event.impact not in impacts:
+            continue
+        if abs(event.time - now) <= window:
+            title = event.title or event.currency
+            labels.append(f"{event.currency}:{title}@{event.time:%H:%M}UTC")
+    return "; ".join(labels)

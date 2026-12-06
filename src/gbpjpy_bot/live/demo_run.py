@@ -33,7 +33,23 @@ from gbpjpy_bot.broker.base import (
 )
 from gbpjpy_bot.config import Config, DemoRunCfg
 from gbpjpy_bot.data.resample import resample_ohlcv
+from gbpjpy_bot.live.telegram import (
+    TelegramNotifier,
+    load_telegram_config,
+    maybe_load_dotenv,
+    msg_bot_start,
+    msg_bot_stop,
+    msg_close,
+    msg_eod,
+    msg_entry,
+    msg_error,
+    msg_kill_switch,
+    msg_mt5_disconnect,
+    msg_mt5_reconnect,
+    msg_order_not_placed,
+)
 from gbpjpy_bot.risk.manager import SymbolSpec, _round_down
+from gbpjpy_bot.strategy.news import load_news, nearby_news_label
 from gbpjpy_bot.strategy.range_breakout import RangeBreakoutSignal, scan_day_session
 from gbpjpy_bot.timeutils import get_zoneinfo, timeframe_delta
 
@@ -59,6 +75,11 @@ CSV_FIELDS = [
     "r_multiple",
     "balance",
     "dry_run",
+    "planned_entry",
+    "fill_price",
+    "slippage_pips",
+    "spread_at_entry",
+    "news_label",
 ]
 
 
@@ -163,9 +184,17 @@ class DemoDayState:
     open_sl: float = 0.0
     open_direction: str = ""
     open_lot: float = 0.0
+    open_time: str = ""  # ISO UTC of fill — for duration in close Telegram
     last_m15_close: str = ""
     # Persisted across Israel day rolls and restarts — never re-book these tickets.
     booked_close_tickets: list[int] = field(default_factory=list)
+    # Planned risk / levels keyed by ticket str — survives restart for correct R.
+    ticket_risk_usd: dict[str, float] = field(default_factory=dict)
+    ticket_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Lifetime stats for EOD vs hold-out (survive day rolls).
+    lifetime_closes: int = 0
+    lifetime_wins: int = 0
+    lifetime_r: float = 0.0
 
 
 def compute_demo_lot(balance: float, sl_pips: float, spec: SymbolSpec, risk_pct: float) -> tuple[bool, float, float, str]:
@@ -192,8 +221,24 @@ def sl_pips_from_fill(direction: str, fill: float, sl: float, pip_size: float) -
     return max(0.0, (sl - fill) / pip_size)
 
 
+def slippage_pips(direction: str, planned: float, fill: float, pip_size: float) -> float:
+    """Signed slippage in pips (positive = worse fill vs planned entry)."""
+    if pip_size <= 0 or planned <= 0 or fill <= 0:
+        return 0.0
+    if direction == "long":
+        return (fill - planned) / pip_size
+    return (planned - fill) / pip_size
+
+
 def signal_key(signal: RangeBreakoutSignal) -> str:
     return f"{signal.day.isoformat()}|{signal.session}|{signal.direction}|{signal.signal_time.value}"
+
+
+def _fmt_opt(value: float, digits: int) -> str:
+    """Format a numeric CSV field; ``0`` is written as ``0.00`` (not blank)."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    return f"{float(value):.{digits}f}"
 
 
 class DemoTradeLog:
@@ -205,9 +250,27 @@ class DemoTradeLog:
         self.zone = get_zoneinfo(timezone)
         self.trades_csv.parent.mkdir(parents=True, exist_ok=True)
         self.daily_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_header()
+
+    def _ensure_header(self) -> None:
         if not self.trades_csv.is_file():
             with self.trades_csv.open("w", encoding="utf-8", newline="") as handle:
                 csv.DictWriter(handle, fieldnames=CSV_FIELDS).writeheader()
+            return
+        with self.trades_csv.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            existing = next(reader, [])
+        if existing == CSV_FIELDS:
+            return
+        # Migrate: re-read rows under old header and rewrite with the current schema.
+        rows: list[dict[str, str]] = []
+        with self.trades_csv.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                rows.append({k: row.get(k, "") for k in CSV_FIELDS})
+        with self.trades_csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
 
     def _israel(self, moment: pd.Timestamp) -> str:
         return moment.tz_convert(self.zone).strftime("%Y-%m-%d %H:%M:%S%z")
@@ -228,25 +291,59 @@ class DemoTradeLog:
         r_multiple: float = float("nan"),
         balance: float = 0.0,
         dry_run: bool = False,
-    ) -> None:
+        planned_entry: float = 0.0,
+        fill_price: float = 0.0,
+        slip_pips: float = float("nan"),
+        spread_at_entry: float = 0.0,
+        news_label: str = "",
+        on_error: Optional[Any] = None,
+    ) -> bool:
+        """Append one row. Never raises: retries once on OSError, returns False on failure."""
         row = {
             "timestamp_israel": self._israel(moment),
             "event": event,
             "reason": reason,
             "direction": direction,
-            "price": f"{price:.5f}" if price else "",
-            "spread_pips": f"{spread_pips:.2f}" if spread_pips else "",
-            "sl": f"{sl:.5f}" if sl else "",
-            "tp": f"{tp:.5f}" if tp else "",
-            "lot": f"{lot:.2f}" if lot else "",
+            "price": _fmt_opt(price, 5),
+            "spread_pips": _fmt_opt(spread_pips, 2),
+            "sl": _fmt_opt(sl, 5),
+            "tp": _fmt_opt(tp, 5),
+            "lot": _fmt_opt(lot, 2),
             "ticket": str(ticket) if ticket else "",
             "r_multiple": "" if (isinstance(r_multiple, float) and math.isnan(r_multiple)) else f"{r_multiple:.4f}",
-            "balance": f"{balance:.2f}" if balance else "",
+            "balance": _fmt_opt(balance, 2),
             "dry_run": "1" if dry_run else "0",
+            "planned_entry": _fmt_opt(planned_entry, 5),
+            "fill_price": _fmt_opt(fill_price, 5),
+            "slippage_pips": (
+                "" if (isinstance(slip_pips, float) and math.isnan(slip_pips)) else f"{slip_pips:.2f}"
+            ),
+            "spread_at_entry": _fmt_opt(spread_at_entry, 2),
+            "news_label": news_label,
         }
-        with self.trades_csv.open("a", encoding="utf-8", newline="") as handle:
-            csv.DictWriter(handle, fieldnames=CSV_FIELDS).writerow(row)
-        logger.info("demo-run %s %s", event, reason or direction)
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                with self.trades_csv.open("a", encoding="utf-8", newline="") as handle:
+                    csv.DictWriter(handle, fieldnames=CSV_FIELDS).writerow(row)
+                logger.info("demo-run %s %s", event, reason or direction)
+                return True
+            except OSError as exc:
+                last_exc = exc
+                logger.warning("demo-run CSV write failed (attempt %d): %s", attempt + 1, exc)
+                time.sleep(0.05)
+        msg = f"demo-run CSV write failed: {last_exc}"
+        logger.error(msg)
+        if on_error is not None:
+            try:
+                on_error(msg)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def write_safe(self, moment: pd.Timestamp, event: str, **kwargs: Any) -> bool:
+        """Alias of :meth:`write` (isolated I/O; never raises)."""
+        return self.write(moment, event, **kwargs)
 
     def write_daily_summary(self, day: str, state: DemoDayState, balance: float) -> Path:
         path = self.daily_dir / f"summary_{day}.txt"
@@ -303,6 +400,17 @@ class DemoRunner:
         self._reconnect_delay = float(self.cfg.engine.reconnect.initial_delay_seconds)
         self._last_heartbeat = 0.0
         self._running = False
+        maybe_load_dotenv(self.cfg.root)
+        self._tg = TelegramNotifier(
+            load_telegram_config(timeout_seconds=float(self.demo.telegram_timeout_seconds))
+        )
+        news_path = self.cfg.resolve_path(self.cfg.news_blackout.file)
+        self._news = load_news(news_path, self.cfg.news_blackout)
+        self._disconnect_since: Optional[float] = None
+        self._disconnect_alerted = False
+        self._session_open = False
+        self._day_closes: list[float] = []  # R multiples closed today (for EOD win rate)
+        self._skip_tg_keys: set[str] = set()  # de-dupe noisy skip Telegram alerts
 
     # ---------------------------------------------------------------- persistence
     def _load_state(self) -> None:
@@ -310,18 +418,84 @@ class DemoRunner:
             return
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-            self.state = DemoDayState(**{k: v for k, v in payload.items() if k in DemoDayState.__dataclass_fields__})
+            filtered = {k: v for k, v in payload.items() if k in DemoDayState.__dataclass_fields__}
+            # JSON object keys are str; normalise ticket maps.
+            if "ticket_risk_usd" in filtered and isinstance(filtered["ticket_risk_usd"], dict):
+                filtered["ticket_risk_usd"] = {str(k): float(v) for k, v in filtered["ticket_risk_usd"].items()}
+            if "ticket_meta" in filtered and isinstance(filtered["ticket_meta"], dict):
+                filtered["ticket_meta"] = {str(k): dict(v) for k, v in filtered["ticket_meta"].items()}
+            self.state = DemoDayState(**filtered)
         except (ValueError, TypeError, KeyError):
             logger.warning("demo-run state file unreadable; starting fresh")
 
     def _save_state(self) -> None:
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self.state), indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.state_path)
+        """Atomic state persist (temp file then rename). Never raises into the trading loop."""
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(asdict(self.state), indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.state_path)
+        except OSError as exc:
+            logger.error("demo-run state save failed: %s", exc)
+            self._notify(msg_error(reason=f"state save failed: {exc}"))
+
+    def _log(self, moment: pd.Timestamp, event: str, **kwargs: Any) -> bool:
+        """CSV write that never stops trading; Telegram on persistent failure."""
+        return self.log.write(
+            moment,
+            event,
+            on_error=lambda msg: self._notify(msg_error(reason=msg)),
+            **kwargs,
+        )
 
     def _israel_day(self, moment: pd.Timestamp) -> str:
         return moment.tz_convert(self.israel).date().isoformat()
+
+    def _notify(self, text: str) -> None:
+        try:
+            self._tg.notify(text)
+        except Exception:  # noqa: BLE001 - notifications must never break trading
+            logger.warning("Telegram notify failed unexpectedly", exc_info=True)
+
+    def _news_label(self, moment: pd.Timestamp) -> str:
+        return nearby_news_label(
+            moment,
+            self._news,
+            self.cfg.news_blackout,
+            minutes=int(self.demo.news_label_minutes),
+        )
+
+    def _mode_label(self) -> str:
+        return "dry-run" if self.dry_run else "DEMO"
+
+    def _eod_message(self, day: str, balance: float, when: Optional[pd.Timestamp] = None) -> str:
+        n = len(self._day_closes)
+        wins = sum(1 for r in self._day_closes if r > _EPS)
+        win_rate = (100.0 * wins / n) if n else 0.0
+        life_n = int(self.state.lifetime_closes)
+        life_avg = (self.state.lifetime_r / life_n) if life_n else 0.0
+        life_win = (100.0 * self.state.lifetime_wins / life_n) if life_n else 0.0
+        moment = when.to_pydatetime() if when is not None else None
+        return msg_eod(
+            day=day,
+            trades=self.state.trades,
+            day_r=self.state.realized_r,
+            win_rate_pct=win_rate,
+            balance=balance,
+            life_trades=life_n,
+            life_avg_r=life_avg,
+            life_win_pct=life_win,
+            holdout_avg_r=float(self.demo.holdout_avg_r),
+            holdout_win_pct=float(self.demo.holdout_win_rate_pct),
+            when=moment,
+        )
+
+    def _duration_label(self, start: pd.Timestamp, end: pd.Timestamp) -> str:
+        minutes = max(0, int((end - start).total_seconds() // 60))
+        if minutes < 60:
+            return f"{minutes}м"
+        hours, mins = divmod(minutes, 60)
+        return f"{hours}ч {mins}м" if mins else f"{hours}ч"
 
     def _roll_day(self, now: pd.Timestamp, balance: float) -> None:
         key = self._israel_day(now)
@@ -329,7 +503,8 @@ class DemoRunner:
             return
         if self.state.day:
             self.log.write_daily_summary(self.state.day, self.state, balance)
-        # Persist booked tickets (and open-position risk) across the day boundary.
+            self._notify(self._eod_message(self.state.day, balance, now))
+        # Persist booked tickets, per-ticket risk, and open-position risk across the day boundary.
         booked = list(self.state.booked_close_tickets)
         open_fields = {
             "open_ticket": self.state.open_ticket,
@@ -338,9 +513,17 @@ class DemoRunner:
             "open_sl": self.state.open_sl,
             "open_direction": self.state.open_direction,
             "open_lot": self.state.open_lot,
+            "open_time": self.state.open_time,
             "last_m15_close": self.state.last_m15_close,
+            "ticket_risk_usd": dict(self.state.ticket_risk_usd),
+            "ticket_meta": {k: dict(v) for k, v in self.state.ticket_meta.items()},
+            "lifetime_closes": self.state.lifetime_closes,
+            "lifetime_wins": self.state.lifetime_wins,
+            "lifetime_r": self.state.lifetime_r,
         }
         self.state = DemoDayState(day=key, booked_close_tickets=booked, **open_fields)
+        self._day_closes = []
+        self._skip_tg_keys = {k for k in self._skip_tg_keys if k.endswith(f"|{key}")}
         self._save_state()
         logger.info("demo-run new Israel day %s (booked tickets kept: %d)", key, len(booked))
 
@@ -356,18 +539,104 @@ class DemoRunner:
             return f"{self.state.consecutive_losses} consecutive losses (max {self.demo.max_consecutive_losses})"
         return None
 
+    def _risk_from_levels(self, direction: str, entry: float, sl: float, lot: float) -> float:
+        if entry <= 0 or sl <= 0 or lot <= 0:
+            return 0.0
+        pips = sl_pips_from_fill(direction, entry, sl, self.cfg.instrument.pip_size)
+        if pips <= _EPS:
+            return 0.0
+        try:
+            spec = self.broker.symbol_spec(self.symbol)
+        except BrokerError:
+            return 0.0
+        return pips * spec.pip_value_per_lot * lot
+
+    def _risk_from_trades_csv(self, ticket: int) -> float:
+        """Recover planned risk from a logged fill/order_sent row (restart fallback)."""
+        if ticket <= 0 or not self.log.trades_csv.is_file():
+            return 0.0
+        try:
+            with self.log.trades_csv.open("r", encoding="utf-8", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    if str(row.get("ticket", "")).strip() != str(ticket):
+                        continue
+                    if row.get("event") not in ("fill", "order_sent", "partial_fill"):
+                        continue
+                    try:
+                        entry = float(row.get("fill_price") or row.get("price") or 0)
+                        sl = float(row.get("sl") or 0)
+                        lot = float(row.get("lot") or 0)
+                        direction = str(row.get("direction") or "long")
+                    except ValueError:
+                        continue
+                    risk = self._risk_from_levels(direction, entry, sl, lot)
+                    if risk > _EPS:
+                        return risk
+        except OSError as exc:
+            logger.warning("demo-run could not read trades CSV for risk recovery: %s", exc)
+        return 0.0
+
     def _risk_usd_for_close(self, closed: ClosedTrade) -> float:
+        """Resolve 1R in USD. Never uses abs(pnl) — that collapsed multi-R losses to ±1R."""
+        key = str(closed.ticket)
+        stored = float(self.state.ticket_risk_usd.get(key, 0.0) or 0.0)
+        if stored > _EPS:
+            return stored
         if self.state.open_ticket == closed.ticket and self.state.open_risk_usd > _EPS:
             return self.state.open_risk_usd
-        if self.state.open_ticket == closed.ticket and self.state.open_entry > 0 and self.state.open_sl > 0:
-            pips = sl_pips_from_fill(closed.direction, self.state.open_entry, self.state.open_sl, self.cfg.instrument.pip_size)
-            if pips > _EPS and self.state.open_lot > 0:
-                try:
-                    spec = self.broker.symbol_spec(self.symbol)
-                    return pips * spec.pip_value_per_lot * self.state.open_lot
-                except BrokerError:
-                    pass
-        return max(abs(closed.pnl_usd), _EPS)
+        meta = self.state.ticket_meta.get(key) or {}
+        if meta:
+            risk = self._risk_from_levels(
+                str(meta.get("direction") or closed.direction),
+                float(meta.get("entry") or 0),
+                float(meta.get("sl") or 0),
+                float(meta.get("lot") or closed.volume or 0),
+            )
+            if risk > _EPS:
+                logger.warning(
+                    "demo-run risk for ticket %s recovered from stored SL/lot (%.2f USD)",
+                    closed.ticket,
+                    risk,
+                )
+                return risk
+        if self.state.open_ticket == closed.ticket:
+            risk = self._risk_from_levels(
+                self.state.open_direction or closed.direction,
+                self.state.open_entry,
+                self.state.open_sl,
+                self.state.open_lot or closed.volume,
+            )
+            if risk > _EPS:
+                logger.warning(
+                    "demo-run risk for ticket %s recomputed from open SL/lot (%.2f USD)",
+                    closed.ticket,
+                    risk,
+                )
+                return risk
+        # Order / fill record in demo_trades.csv (MT5 history analogue via our log + magic).
+        risk = self._risk_from_trades_csv(closed.ticket)
+        if risk > _EPS:
+            logger.warning(
+                "demo-run risk for ticket %s recovered from trades CSV / order record (%.2f USD)",
+                closed.ticket,
+                risk,
+            )
+            return risk
+        # Last resort: levels on the closed trade itself (entry + volume) with open_sl if any.
+        risk = self._risk_from_levels(closed.direction, closed.price_open, self.state.open_sl, closed.volume)
+        if risk > _EPS:
+            logger.warning(
+                "demo-run risk for ticket %s recomputed from close entry + stored SL (%.2f USD)",
+                closed.ticket,
+                risk,
+            )
+            return risk
+        logger.error(
+            "demo-run cannot resolve risk for ticket %s — refusing abs(pnl) fallback; using volume*pip proxy skipped",
+            closed.ticket,
+        )
+        self._notify(msg_error(reason=f"risk missing ticket={closed.ticket}"))
+        return 0.0
 
     def _register_close(self, closed: ClosedTrade, risk_usd: float, now: pd.Timestamp, balance: float) -> None:
         if closed.ticket in self.state.booked_close_tickets:
@@ -380,39 +649,67 @@ class DemoRunner:
             self.state.booked_close_tickets.append(closed.ticket)
             if len(self.state.booked_close_tickets) > 500:
                 self.state.booked_close_tickets = self.state.booked_close_tickets[-300:]
+            # Clear stale open_* if this ticket was still marked open after a day roll.
+            self._clear_open_if_ticket(closed.ticket)
             self._save_state()
             return
-        r_mult = closed.pnl_usd / risk_usd if risk_usd > _EPS else 0.0
+        if risk_usd <= _EPS:
+            logger.error(
+                "demo-run skip R booking for ticket %s (risk unresolved; kill-switch not fed abs(pnl))",
+                closed.ticket,
+            )
+            self.state.booked_close_tickets.append(closed.ticket)
+            self._clear_open_if_ticket(closed.ticket)
+            self._save_state()
+            return
+        r_mult = closed.pnl_usd / risk_usd
+        planned = self.state.open_entry if self.state.open_ticket == closed.ticket else closed.price_open
+        meta = self.state.ticket_meta.get(str(closed.ticket)) or {}
+        if planned <= 0 and meta:
+            planned = float(meta.get("entry") or 0)
         self.state.realized_r += r_mult
+        self.state.lifetime_closes += 1
+        self.state.lifetime_r += r_mult
         if closed.pnl_usd < -_EPS:
             self.state.consecutive_losses += 1
             outcome = "loss"
+            win = False
         elif closed.pnl_usd > _EPS:
             self.state.consecutive_losses = 0
+            self.state.lifetime_wins += 1
             outcome = "win"
+            win = True
         else:
             self.state.consecutive_losses = 0
             outcome = "be"
+            win = False
         self.state.booked_close_tickets.append(closed.ticket)
         if len(self.state.booked_close_tickets) > 500:
             self.state.booked_close_tickets = self.state.booked_close_tickets[-300:]
-        if self.state.open_ticket == closed.ticket:
-            self.state.open_ticket = 0
-            self.state.open_risk_usd = 0.0
-            self.state.open_entry = 0.0
-            self.state.open_sl = 0.0
-            self.state.open_direction = ""
-            self.state.open_lot = 0.0
+        open_time = self.state.open_time
+        meta = self.state.ticket_meta.get(str(closed.ticket)) or {}
+        if not open_time and meta.get("time"):
+            open_time = str(meta["time"])
+        self._clear_open_if_ticket(closed.ticket)
         blocked = None
+        kill_reason = ""
         if self.state.consecutive_losses >= self.demo.max_consecutive_losses:
             blocked = f"{self.state.consecutive_losses} consecutive losses"
+            kill_reason = f"{self.demo.max_consecutive_losses} убытка подряд"
         elif self.state.realized_r <= -self.demo.max_daily_loss_r + _EPS:
-            blocked = f"daily loss {self.state.realized_r:+.2f}R"
+            blocked = f"daily loss {self.state.realized_r:+.2f}R (max -{self.demo.max_daily_loss_r:g}R)"
+            kill_reason = f"лимит −{self.demo.max_daily_loss_r:g}R за день"
+        elif self.state.trades >= self.demo.max_trades_per_day:
+            # trades already counted on entry; surface if we somehow close into the cap
+            kill_reason = f"{self.demo.max_trades_per_day} сделок за день"
         if blocked and not self.state.ended_reason:
             self.state.ended_reason = blocked
-            self.log.write(now, "day_halt", reason=blocked, r_multiple=r_mult, balance=balance, dry_run=self.dry_run)
+            self._log(now, "day_halt", reason=blocked, r_multiple=r_mult, balance=balance, dry_run=self.dry_run)
             logger.warning("demo-run kill-switch: stop new entries until next Israel day (%s)", blocked)
-        self.log.write(
+            self._notify(msg_kill_switch(reason=kill_reason or blocked, when=now.to_pydatetime()))
+        news = self._news_label(now)
+        self._day_closes.append(r_mult)
+        self._log(
             now,
             "close",
             reason=f"{closed.reason}/{outcome}",
@@ -423,14 +720,72 @@ class DemoRunner:
             r_multiple=r_mult,
             balance=balance,
             dry_run=self.dry_run,
+            planned_entry=planned,
+            fill_price=closed.price_open,
+            news_label=news,
         )
+        try:
+            start_ts = pd.Timestamp(open_time) if open_time else closed.time_open
+        except (ValueError, TypeError):
+            start_ts = closed.time_open
+        if start_ts.tzinfo is None:
+            start_ts = start_ts.tz_localize("UTC")
+        duration = self._duration_label(start_ts, closed.time_close)
+        if outcome != "be":
+            self._notify(
+                msg_close(
+                    win=win,
+                    r_mult=r_mult,
+                    pnl_usd=closed.pnl_usd,
+                    entry=float(planned or closed.price_open),
+                    exit_price=float(closed.price_close),
+                    duration=duration,
+                    day_r=self.state.realized_r,
+                    trades_today=self.state.trades,
+                    max_trades=int(self.demo.max_trades_per_day),
+                    when=now.to_pydatetime(),
+                )
+            )
         self._save_state()
 
+    def _clear_open_if_ticket(self, ticket: int) -> None:
+        key = str(ticket)
+        self.state.ticket_risk_usd.pop(key, None)
+        self.state.ticket_meta.pop(key, None)
+        if self.state.open_ticket != ticket:
+            return
+        self.state.open_ticket = 0
+        self.state.open_risk_usd = 0.0
+        self.state.open_entry = 0.0
+        self.state.open_sl = 0.0
+        self.state.open_direction = ""
+        self.state.open_lot = 0.0
+        self.state.open_time = ""
+
     # ---------------------------------------------------------------- signals (backtest path)
+    def _in_london_window(self, now: pd.Timestamp) -> bool:
+        day = now.tz_convert(self.israel).date()
+        zone = get_zoneinfo(self._session.timezone or self._rb.timezone)
+        open_at = pd.Timestamp(datetime.combine(day, self._session.range_start), tz=zone).tz_convert("UTC")
+        close_at = pd.Timestamp(datetime.combine(day, self._session.close_at), tz=zone).tz_convert("UTC")
+        return open_at <= now <= close_at
+
+    def _track_session(self, now: pd.Timestamp) -> None:
+        # Session boundaries are logged only (no Telegram).
+        inside = self._in_london_window(now)
+        if inside and not self._session_open:
+            self._session_open = True
+            self.log.write(now, "session_start", reason="London window open", dry_run=self.dry_run)
+        elif not inside and self._session_open:
+            self._session_open = False
+            self.log.write(now, "session_end", reason="London window closed", dry_run=self.dry_run)
+
     def _evaluate_signal(self, m1: pd.DataFrame, now: pd.Timestamp) -> tuple[Optional[RangeBreakoutSignal], str]:
         day = now.tz_convert(self.israel).date()
         if day.weekday() not in set(self.cfg.session.trading_days):
-            return None, "not a trading weekday (Israel)"
+            return None, "outside_window: not a trading weekday (Israel)"
+        if not self._in_london_window(now):
+            return None, "outside_window: outside London session"
         m5 = resample_ohlcv(m1, self._rb.entry_timeframe)
         m15 = resample_ohlcv(m1, self._rb.trend_filter.timeframe) if self._rb.trend_filter.enabled else None
         found = scan_day_session(
@@ -449,6 +804,11 @@ class DemoRunner:
         if found.signal_time > now + pd.Timedelta(seconds=1):
             return None, "signal in the future (data skew)"
         return found, "signal"
+
+    def _skip(self, now: pd.Timestamp, category: str, detail: str, **kwargs: Any) -> None:
+        """Skipped signals are log-only (no Telegram)."""
+        reason = f"{category}: {detail}" if detail else category
+        self.log.write(now, "skipped_signal", reason=reason, dry_run=self.dry_run, **kwargs)
 
     # ---------------------------------------------------------------- loop helpers
     def _positions(self) -> list[Position]:
@@ -494,20 +854,6 @@ class DemoRunner:
             except BrokerError:
                 spec = SymbolSpec(0.01, 0.01, 100.0, self.cfg.broker.pip_value_fallback_usd_per_lot)
             pnl = self._pnl_usd(pos.direction, pos.price_open, exit_price, pos.volume, spec)
-            risk_usd = self.state.open_risk_usd if self.state.open_ticket == pos.ticket and self.state.open_risk_usd > _EPS else max(abs(pnl), _EPS)
-            r_mult = pnl / risk_usd if risk_usd > _EPS else 0.0
-            self.log.write(
-                now,
-                "force_close",
-                reason="session_close",
-                direction=pos.direction,
-                price=exit_price,
-                lot=pos.volume,
-                ticket=pos.ticket,
-                r_multiple=r_mult,
-                balance=balance,
-                dry_run=False,
-            )
             closed = ClosedTrade(
                 ticket=pos.ticket,
                 direction=pos.direction,
@@ -518,6 +864,20 @@ class DemoRunner:
                 time_open=pos.time_open,
                 time_close=now,
                 reason="manual",
+            )
+            risk_usd = self._risk_usd_for_close(closed)
+            r_mult = pnl / risk_usd if risk_usd > _EPS else 0.0
+            self._log(
+                now,
+                "force_close",
+                reason="session_close",
+                direction=pos.direction,
+                price=exit_price,
+                lot=pos.volume,
+                ticket=pos.ticket,
+                r_multiple=r_mult,
+                balance=balance,
+                dry_run=False,
             )
             self._register_close(closed, risk_usd, now, balance)
 
@@ -554,17 +914,21 @@ class DemoRunner:
     ) -> tuple[bool, str]:
         """One order attempt. Returns ``(done, reason)`` where done means stop retrying."""
         spread_pips, bid, ask = self._spread_pips()
+        planned = float(signal.entry)
+        news = self._news_label(now)
         if spread_pips > self.demo.max_spread_pips + _EPS:
-            self.log.write(
+            self._skip(
                 now,
-                "order_attempt",
-                reason=f"attempt {attempt}: spread {spread_pips:.2f} > max {self.demo.max_spread_pips:g}",
+                "spread",
+                f"attempt {attempt}: {spread_pips:.2f} > max {self.demo.max_spread_pips:g}",
                 direction=signal.direction,
                 spread_pips=spread_pips,
+                spread_at_entry=spread_pips,
                 sl=signal.sl,
                 tp=signal.tp,
+                planned_entry=planned,
                 balance=balance,
-                dry_run=self.dry_run,
+                news_label=news,
             )
             return False, "spread"
         expected_fill = ask if signal.direction == "long" else bid
@@ -577,10 +941,11 @@ class DemoRunner:
                 direction=signal.direction,
                 price=expected_fill,
                 sl=signal.sl,
+                planned_entry=planned,
                 balance=balance,
                 dry_run=self.dry_run,
             )
-            return True, "bad_sl"  # no point retrying
+            return True, "bad_sl"  # no point retrying — log only
         ok, lot, risk_usd, size_reason = compute_demo_lot(balance, sl_pips, spec, self.demo.risk_per_trade_pct)
         if not ok:
             self.log.write(
@@ -590,10 +955,11 @@ class DemoRunner:
                 direction=signal.direction,
                 price=expected_fill,
                 sl=signal.sl,
+                planned_entry=planned,
                 balance=balance,
                 dry_run=self.dry_run,
             )
-            return True, "sizing"
+            return True, "sizing"  # log only
         self.log.write(
             now,
             "order_attempt",
@@ -604,8 +970,11 @@ class DemoRunner:
             sl=signal.sl,
             tp=signal.tp,
             lot=lot,
+            planned_entry=planned,
+            spread_at_entry=spread_pips,
             balance=balance,
             dry_run=self.dry_run,
+            news_label=news,
         )
         if self.dry_run:
             self.log.write(
@@ -618,8 +987,26 @@ class DemoRunner:
                 sl=signal.sl,
                 tp=signal.tp,
                 lot=lot,
+                planned_entry=planned,
+                spread_at_entry=spread_pips,
                 balance=balance,
                 dry_run=True,
+                news_label=news,
+            )
+            # Dry-run still shows the entry Telegram so operators can preview sizing.
+            self._notify(
+                msg_entry(
+                    direction=signal.direction,
+                    symbol=self.symbol,
+                    price=expected_fill,
+                    sl=float(signal.sl),
+                    tp=float(signal.tp),
+                    lot=lot,
+                    risk_usd=risk_usd,
+                    risk_r=1.0,
+                    rr=float(getattr(signal, "rr", 0.0) or 0.0),
+                    when=now.to_pydatetime(),
+                )
             )
             return True, "dry_run"
         ensure_demo_account(self.broker)
@@ -637,11 +1024,15 @@ class DemoRunner:
                 sl=signal.sl,
                 tp=signal.tp,
                 lot=lot,
+                planned_entry=planned,
+                spread_at_entry=spread_pips,
                 balance=balance,
                 dry_run=False,
             )
+            # Rejects are log-only; permanent give-up notifies once from _maybe_enter.
             return False, "reject"
         fill_price, fill_volume, partial, fill_note = self._verify_fill(result, lot, signal.direction)
+        slip = slippage_pips(signal.direction, planned, fill_price, self.cfg.instrument.pip_size)
         actual_sl_pips = sl_pips_from_fill(signal.direction, fill_price, signal.sl, self.cfg.instrument.pip_size)
         actual_risk = fill_volume * actual_sl_pips * spec.pip_value_per_lot if actual_sl_pips > _EPS else risk_usd
         self.log.write(
@@ -655,8 +1046,13 @@ class DemoRunner:
             tp=signal.tp,
             lot=fill_volume,
             ticket=result.ticket,
+            planned_entry=planned,
+            fill_price=fill_price,
+            slip_pips=slip,
+            spread_at_entry=spread_pips,
             balance=balance,
             dry_run=False,
+            news_label=news,
         )
         self.log.write(
             now,
@@ -669,8 +1065,13 @@ class DemoRunner:
             tp=signal.tp,
             lot=fill_volume,
             ticket=result.ticket,
+            planned_entry=planned,
+            fill_price=fill_price,
+            slip_pips=slip,
+            spread_at_entry=spread_pips,
             balance=balance,
             dry_run=False,
+            news_label=news,
         )
         if partial:
             self.log.write(
@@ -681,8 +1082,13 @@ class DemoRunner:
                 price=fill_price,
                 lot=fill_volume,
                 ticket=result.ticket,
+                planned_entry=planned,
+                fill_price=fill_price,
+                slip_pips=slip,
+                spread_at_entry=spread_pips,
                 balance=balance,
                 dry_run=False,
+                news_label=news,
             )
         self.state.open_ticket = result.ticket
         self.state.open_risk_usd = actual_risk
@@ -690,34 +1096,66 @@ class DemoRunner:
         self.state.open_sl = signal.sl
         self.state.open_direction = signal.direction
         self.state.open_lot = fill_volume
+        self.state.open_time = now.isoformat()
+        tkey = str(result.ticket)
+        self.state.ticket_risk_usd[tkey] = float(actual_risk)
+        self.state.ticket_meta[tkey] = {
+            "entry": float(fill_price),
+            "sl": float(signal.sl),
+            "lot": float(fill_volume),
+            "direction": signal.direction,
+            "time": now.isoformat(),
+            "rr": float(getattr(signal, "rr", 0.0) or 0.0),
+        }
+        self._save_state()
+        self._notify(
+            msg_entry(
+                direction=signal.direction,
+                symbol=self.symbol,
+                price=fill_price,
+                sl=float(signal.sl),
+                tp=float(signal.tp),
+                lot=fill_volume,
+                risk_usd=actual_risk,
+                risk_r=1.0,
+                rr=float(getattr(signal, "rr", 0.0) or 0.0),
+                when=now.to_pydatetime(),
+            )
+        )
         return True, "filled"
 
     def _maybe_enter(self, now: pd.Timestamp, m1: pd.DataFrame, balance: float, spec: SymbolSpec) -> None:
         blocked = self._day_blocked()
         if blocked:
-            self.log.write(now, "no_entry", reason=f"day halted: {blocked}", balance=balance, dry_run=self.dry_run)
+            self._skip(now, "kill-switch", blocked, balance=balance)
             return
         if self._positions():
             self.log.write(now, "no_entry", reason="position already open (magic)", balance=balance, dry_run=self.dry_run)
             return
         signal, reason = self._evaluate_signal(m1, now)
         if signal is None:
-            self.log.write(now, "no_signal", reason=reason, balance=balance, dry_run=self.dry_run)
+            if reason.startswith("outside_window"):
+                self._skip(now, "outside_window", reason.split(":", 1)[-1].strip(), balance=balance)
+            else:
+                self.log.write(now, "no_signal", reason=reason, balance=balance, dry_run=self.dry_run)
             return
         key = signal_key(signal)
         if key in self.state.traded_signal_keys:
-            self.log.write(now, "no_entry", reason="signal already acted on", direction=signal.direction, dry_run=self.dry_run)
+            self._skip(now, "lock", "signal already acted on", direction=signal.direction, balance=balance)
             return
+        news = self._news_label(now)
         self.log.write(
             now,
             "signal",
             reason="london range-breakout",
             direction=signal.direction,
             price=signal.entry,
+            planned_entry=float(signal.entry),
             sl=signal.sl,
             tp=signal.tp,
             balance=balance,
             dry_run=self.dry_run,
+            news_label=news,
         )
         max_attempts = 1 + MAX_ORDER_RETRIES
         for attempt in range(1, max_attempts + 1):
@@ -738,11 +1176,22 @@ class DemoRunner:
             if done and status in ("filled", "dry_run"):
                 self.state.traded_signal_keys.append(key)
                 self.state.trades += 1
+                if self.state.trades >= self.demo.max_trades_per_day and not self.state.ended_reason:
+                    self.state.ended_reason = f"{self.state.trades} trades today (max {self.demo.max_trades_per_day})"
+                    self._notify(
+                        msg_kill_switch(
+                            reason=f"{self.demo.max_trades_per_day} сделок за день",
+                            when=now.to_pydatetime(),
+                        )
+                    )
                 self._save_state()
                 return
             if done:
-                # Permanent failure (sizing / bad SL) — mark acted so we do not spin forever.
+                # Permanent failure (sizing / bad SL) — mark acted; Telegram once.
                 self.state.traded_signal_keys.append(key)
+                self._notify(
+                    msg_order_not_placed(reason=f"отказ: {status}", when=now.to_pydatetime())
+                )
                 self._save_state()
                 return
             if attempt < max_attempts:
@@ -750,6 +1199,12 @@ class DemoRunner:
         # Retries exhausted without a fill — leave signal unmarked so a later M15 can re-evaluate;
         # this M15 bar's gate is still advanced by the caller.
         self.log.write(now, "order_give_up", reason=f"rejected after {max_attempts} attempts", dry_run=self.dry_run)
+        self._notify(
+            msg_order_not_placed(
+                reason=f"отклонён после {max_attempts} попыток",
+                when=now.to_pydatetime(),
+            )
+        )
 
     def _heartbeat(self, now: pd.Timestamp, balance: float, positions: list[Position]) -> None:
         period = self.demo.heartbeat_minutes * 60.0
@@ -757,13 +1212,15 @@ class DemoRunner:
             return
         self._last_heartbeat = time.monotonic()
         israel = now.tz_convert(self.israel)
+        connected = bool(self.broker.is_connected())
         logger.info(
-            "HEARTBEAT %s UTC / %s Israel | demo-run preset=%s dry_run=%s balance=%.2f open=%d trades_today=%d "
+            "HEARTBEAT %s UTC / %s Israel | demo-run preset=%s dry_run=%s mt5=%s balance=%.2f open=%d trades_today=%d "
             "realized_R=%+.2f halt=%s",
             now.strftime("%Y-%m-%d %H:%M"),
             israel.strftime("%Y-%m-%d %H:%M"),
             self.preset_name,
             self.dry_run,
+            "connected" if connected else "disconnected",
             balance,
             len(positions),
             self.state.trades,
@@ -771,12 +1228,31 @@ class DemoRunner:
             self.state.ended_reason or "off",
         )
 
+    def _check_disconnect_alert(self, connected: bool) -> None:
+        if connected:
+            self._disconnect_since = None
+            self._disconnect_alerted = False
+            return
+        if self._disconnect_since is None:
+            self._disconnect_since = time.monotonic()
+            return
+        elapsed_min = (time.monotonic() - self._disconnect_since) / 60.0
+        if elapsed_min >= float(self.demo.disconnect_alert_minutes) and not self._disconnect_alerted:
+            self._disconnect_alerted = True
+            self._notify(
+                msg_mt5_disconnect(minutes=float(self.demo.disconnect_alert_minutes))
+            )
+
     def _connect(self) -> None:
         self.broker.connect()
         ensure_demo_account(self.broker)
 
     def _handle_disconnect(self, exc: Exception) -> None:
         logger.error("CONNECTION LOST: %s — no new entries; retrying in %.0fs", exc, self._reconnect_delay)
+        # Telegram only after disconnect_alert_minutes (see _check_disconnect_alert).
+        if self._disconnect_since is None:
+            self._disconnect_since = time.monotonic()
+        self._check_disconnect_alert(False)
         try:
             self.broker.disconnect()
         except Exception:  # noqa: BLE001
@@ -788,31 +1264,52 @@ class DemoRunner:
     def run(self) -> None:
         if self.preset_name not in self.cfg.range_breakout.presets:
             raise ValueError(f"unknown range-breakout preset {self.preset_name!r}")
-        self.lock.acquire()
+        try:
+            self.lock.acquire()
+        except DemoRunLockError as exc:
+            self._notify(msg_error(reason=f"lock: {exc}"))
+            raise
         self._load_state()
         self._running = True
+        crashed = False
         logger.info(
             "demo-run starting preset=%s magic=%s dry_run=%s (DEMO accounts only)",
             self.preset_name,
             self.magic,
             self.dry_run,
         )
+        self._notify(
+            msg_bot_start(
+                preset=self.preset_name,
+                magic=self.magic,
+                mode=self._mode_label(),
+                risk_pct=float(self.demo.risk_per_trade_pct),
+            )
+        )
         try:
             while self._running:
                 try:
                     if not self.broker.is_connected():
+                        was_down = self._disconnect_since is not None
                         self._connect()
                         self._reconnect_delay = float(self.cfg.engine.reconnect.initial_delay_seconds)
+                        self._disconnect_since = None
+                        self._disconnect_alerted = False
                         logger.info("CONNECTION RESTORED (account DEMO)")
+                        if was_down:
+                            self._notify(msg_mt5_reconnect())
                     ensure_demo_account(self.broker)
                     now = self.broker.now()
                     info = self.broker.account_info()
                     self._roll_day(now, info.balance)
+                    self._track_session(now)
                     self._sync_closes(now, info.balance)
                     positions = self._positions()
                     self._force_flat_if_needed(now, positions, info.balance)
                     positions = self._positions()
                     self._heartbeat(now, info.balance, positions)
+                    # Disconnect alert is independent of heartbeat (2 min vs 5 min).
+                    self._check_disconnect_alert(bool(self.broker.is_connected()))
 
                     m1 = self.broker.get_m1_candles(self.symbol, self.demo.m1_lookback_bars)
                     if m1.empty or len(m1) < 100:
@@ -842,16 +1339,36 @@ class DemoRunner:
                     self._handle_disconnect(exc)
                 except BrokerError as exc:
                     logger.exception("broker error: %s", exc)
+                    self._notify(msg_error(reason=str(exc)))
                     time.sleep(self.demo.poll_interval_seconds)
                 except KeyboardInterrupt:
                     logger.info("demo-run stopped by user")
                     self._running = False
+        except Exception as exc:
+            crashed = True
+            logger.exception("demo-run crashed: %s", exc)
+            self._notify(msg_error(reason=f"CRASH {type(exc).__name__}: {exc}"))
+            raise
         finally:
             try:
                 now = self.broker.now() if self.broker.is_connected() else pd.Timestamp.now(tz="UTC")
                 bal = self.broker.account_info().balance if self.broker.is_connected() else 0.0
                 if self.state.day:
                     self.log.write_daily_summary(self.state.day, self.state, bal)
+                    if not crashed:
+                        self._notify(self._eod_message(self.state.day, bal, now))
+            except Exception:  # noqa: BLE001
+                pass
+            self._notify(
+                msg_bot_stop(
+                    preset=self.preset_name,
+                    magic=self.magic,
+                    mode=self._mode_label() + (" · crash" if crashed else ""),
+                    risk_pct=float(self.demo.risk_per_trade_pct),
+                )
+            )
+            try:
+                self._tg.close()
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -882,6 +1399,8 @@ __all__ = [
     "ensure_demo_account",
     "run_demo",
     "signal_key",
+    "slippage_pips",
     "sl_pips_from_fill",
+    "_fmt_opt",
     "_pid_is_alive",
 ]

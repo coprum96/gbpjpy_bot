@@ -467,17 +467,21 @@ demo_run:
   magic_number: 20260606
   comment: "bot_trend_m15_ema50"
   risk_per_trade_pct: 0.5             # ~250 USD = 1R on a 50k demo
-  max_trades_per_day: 3
-  max_consecutive_losses: 3
-  max_daily_loss_r: 3.0               # stop new entries for the day at -3R realised
+  max_trades_per_day: 6
+  max_consecutive_losses: 4
+  max_daily_loss_r: 5.0               # stop new entries for the day at -5R realised
   max_spread_pips: 4.0                # skip entry when live spread is wider
   m1_lookback_bars: 2500              # enough closed M1 for M15 EMA(50) + London day
   poll_interval_seconds: 5
   heartbeat_minutes: 5
+  disconnect_alert_minutes: 2         # Telegram if MT5 disconnected longer than this
+  news_label_minutes: 60              # label nearby high-impact news in the log only (no filter)
+  telegram_timeout_seconds: 5
   lock_file: "logs/demo_run.lock"
   trades_csv: "logs/demo_trades.csv"
   daily_summary_dir: "logs/demo_daily"
   state_file: "logs/demo_run_state.json"
+  equity_curve_file: "logs/demo_equity.png"
   holdout_trades: 200                 # printed by demo-report (reference only; not retuned)
   holdout_avg_r: 0.039
   holdout_win_rate_pct: 45.0

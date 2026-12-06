@@ -496,17 +496,23 @@ class DemoRunCfg(_Section):
     magic_number: int = 20260606
     comment: str = "bot_trend_m15_ema50"
     risk_per_trade_pct: float = Field(default=0.5, gt=0)
-    max_trades_per_day: int = Field(default=3, ge=1)
-    max_consecutive_losses: int = Field(default=3, ge=1)
-    max_daily_loss_r: float = Field(default=3.0, gt=0)
+    max_trades_per_day: int = Field(default=6, ge=1)
+    max_consecutive_losses: int = Field(default=4, ge=1)
+    max_daily_loss_r: float = Field(default=5.0, gt=0)
     max_spread_pips: float = Field(default=4.0, gt=0)
     m1_lookback_bars: int = Field(default=2500, ge=500)
     poll_interval_seconds: float = Field(default=5.0, gt=0)
     heartbeat_minutes: float = Field(default=5.0, gt=0)
+    disconnect_alert_minutes: float = Field(default=2.0, gt=0)
+    """Telegram alert if MT5 stays disconnected longer than this."""
+    news_label_minutes: int = Field(default=60, ge=0)
+    """Label (not filter) high-impact news within this many minutes of the trade time."""
+    telegram_timeout_seconds: float = Field(default=5.0, gt=0)
     lock_file: str = "logs/demo_run.lock"
     trades_csv: str = "logs/demo_trades.csv"
     daily_summary_dir: str = "logs/demo_daily"
     state_file: str = "logs/demo_run_state.json"
+    equity_curve_file: str = "logs/demo_equity.png"
     holdout_trades: int = Field(default=200, ge=0)
     holdout_avg_r: float = 0.039
     holdout_win_rate_pct: float = 45.0
@@ -515,6 +521,7 @@ class DemoRunCfg(_Section):
     check_trades_csv = field_validator("trades_csv")(_v_path)
     check_daily_summary_dir = field_validator("daily_summary_dir")(_v_path)
     check_state_file = field_validator("state_file")(_v_path)
+    check_equity_curve_file = field_validator("equity_curve_file")(_v_path)
 
 
 class ExamplesCfg(_Section):
