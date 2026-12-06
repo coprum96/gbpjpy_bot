@@ -288,7 +288,8 @@ def _data_fingerprint(m1: pd.DataFrame, end: pd.Timestamp) -> str:
 
 
 def scan_cache_key(rb: RangeBreakoutCfg, m1: pd.DataFrame, end: pd.Timestamp) -> str:
-    raw = "|".join((_rb_signature(rb), _data_fingerprint(m1, end), "rb-first"))
+    # v2: invalidate caches written when breakout+trend incorrectly rejected the day on the first miss.
+    raw = "|".join((_rb_signature(rb), _data_fingerprint(m1, end), "rb-first-v2"))
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 

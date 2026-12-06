@@ -420,6 +420,81 @@ def test_ny_retest_skips_without_retest_within_window(base_cfg) -> None:
     assert signal is None
 
 
+def test_trend_filter_skips_first_breakout_and_keeps_scanning(base_cfg, monkeypatch) -> None:
+    """Frozen London behaviour: a trend miss must ``continue``, not reject the whole day.
+
+    Regression for 3e01155 which took only the first breakout and returned None when the
+    M15 EMA slope disagreed, cutting trend_m15_ema50 from 444 to 314 trades.
+    """
+    from datetime import date as date_cls
+
+    import gbpjpy_bot.strategy.range_breakout as rb_mod
+    from gbpjpy_bot.config import RangeBreakoutTrendFilterCfg
+    from gbpjpy_bot.data.resample import resample_ohlcv
+
+    # Allow only longs (simulates a rising M15 EMA50 slope).
+    monkeypatch.setattr(
+        rb_mod,
+        "_trend_allows",
+        lambda direction, m15, as_of, period: direction == "long",
+    )
+
+    # Range 07:00-09:00 Israel = 05:00-07:00 UTC: 190.00-190.20
+    range_rows = []
+    for i in range(120):
+        mid = 190.10 + (0.10 if (i // 10) % 2 == 0 else -0.10)
+        range_rows.append((mid, max(mid, 190.20), min(mid, 190.00), mid, 10.0, 15.0))
+    range_part = make_candles("2024-02-06 05:00", range_rows, minutes=1)
+
+    # First M5: short breakout (trend rejects → must keep scanning).
+    short_rows = []
+    for i in range(5):
+        close = 190.05 - 0.02 * (i + 1)
+        short_rows.append((190.05, 190.08, min(189.90, close), close, 10.0, 15.0))
+    short_part = make_candles("2024-02-06 07:00", short_rows, minutes=1)
+
+    inside = make_candles(
+        "2024-02-06 07:05",
+        [(190.10, 190.12, 190.08, 190.10, 10.0, 15.0)] * 5,
+        minutes=1,
+    )
+
+    # Later M5: long breakout (trend accepts).
+    long_rows = []
+    for i in range(5):
+        close = 190.15 + 0.03 * (i + 1)
+        long_rows.append((190.15, max(190.20, close), 190.10, close, 10.0, 15.0))
+    long_part = make_candles("2024-02-06 07:10", long_rows, minutes=1)
+
+    tail = make_candles(
+        "2024-02-06 07:15",
+        [(190.30, 190.32, 190.28, 190.30, 5.0, 15.0)] * 60,
+        minutes=1,
+    )
+    pre = make_candles("2024-02-05 00:00", [(190.1, 190.12, 190.08, 190.1, 5.0, 15.0)] * (24 * 60), minutes=1)
+    frame = pd.concat([pre, range_part, short_part, inside, long_part, tail])
+
+    rb = base_cfg.range_breakout.model_copy(
+        update={"trend_filter": RangeBreakoutTrendFilterCfg(enabled=True, timeframe="M15", ema_period=50)}
+    )
+    m5 = resample_ohlcv(frame, "M5")
+    m15 = resample_ohlcv(frame, "M15")
+    signal = scan_day_session(
+        frame,
+        m5,
+        m15,
+        date_cls(2024, 2, 6),
+        rb.sessions["london"],
+        rb,
+        pip_size=base_cfg.instrument.pip_size,
+        point_size=base_cfg.instrument.point_size,
+        simulated_spread_pips=base_cfg.csv_data.simulated_spread_pips,
+    )
+    assert signal is not None
+    assert signal.direction == "long"
+    assert signal.signal_time == pd.Timestamp("2024-02-06 07:15", tz="UTC")
+
+
 def test_ny_lab_combined_row_uses_london_trend_and_best_ny(base_cfg, tmp_path) -> None:
     """Combined report row appears when NY presets run; hold-out never scanned."""
     frame = _london_breakout_day()

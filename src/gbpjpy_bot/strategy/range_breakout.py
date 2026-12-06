@@ -215,34 +215,52 @@ def _scan_breakout(
     close_at: pd.Timestamp,
     london_direction: Optional[Direction],
 ) -> Optional[RangeBreakoutSignal]:
+    """First M5 close beyond the range that also passes optional filters.
+
+    Matches the original London ``trend_m15_ema50`` behaviour: a breakout that fails the
+    M15 EMA slope (or London-direction) filter is skipped and later M5 closes in the
+    entry window are still considered. Do not collapse this to "first breakout then
+    reject the day" — that cut the frozen London trend sample from 444 to 314 trades.
+    """
     delta = timeframe_delta(cfg.entry_timeframe)
-    found = _first_breakout(entry_bars, high, low, delta, entry_hi, close_at)
-    if found is None:
-        return None
-    _pos, close_time, direction, _eh, _el = found
-    if cfg.trend_filter.enabled:
-        if m15 is None or not _trend_allows(direction, m15, close_time, cfg.trend_filter.ema_period):
-            return None
-    if cfg.require_london_same_direction and (london_direction is None or london_direction != direction):
-        return None
-    raw_sl = low if direction == "long" else high
-    return _build_signal(
-        day=day,
-        session=session.name,
-        direction=direction,
-        high=high,
-        low=low,
-        range_pips=range_pips,
-        close_time=close_time,
-        m1=m1,
-        raw_sl=raw_sl,
-        cfg=cfg,
-        pip_size=pip_size,
-        point_size=point_size,
-        simulated_spread_pips=simulated_spread_pips,
-        close_at=close_at,
-        style="breakout",
-    )
+    for open_time, row in entry_bars.iterrows():
+        close_time = open_time + delta
+        if close_time > entry_hi or close_time > close_at:
+            break
+        close = float(row.close)
+        direction: Optional[Direction]
+        if close > high + _EPS:
+            direction = "long"
+        elif close < low - _EPS:
+            direction = "short"
+        else:
+            continue
+        if cfg.trend_filter.enabled:
+            if m15 is None or not _trend_allows(direction, m15, close_time, cfg.trend_filter.ema_period):
+                continue
+        if cfg.require_london_same_direction and (london_direction is None or london_direction != direction):
+            continue
+        raw_sl = low if direction == "long" else high
+        found = _build_signal(
+            day=day,
+            session=session.name,
+            direction=direction,
+            high=high,
+            low=low,
+            range_pips=range_pips,
+            close_time=close_time,
+            m1=m1,
+            raw_sl=raw_sl,
+            cfg=cfg,
+            pip_size=pip_size,
+            point_size=point_size,
+            simulated_spread_pips=simulated_spread_pips,
+            close_at=close_at,
+            style="breakout",
+        )
+        if found is not None:
+            return found
+    return None
 
 
 def _scan_fade(
