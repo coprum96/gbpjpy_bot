@@ -516,12 +516,46 @@ class DemoRunCfg(_Section):
     holdout_trades: int = Field(default=200, ge=0)
     holdout_avg_r: float = 0.039
     holdout_win_rate_pct: float = 45.0
+    # Dry-run paper trading: friction applied to realized R (-1 at SL, +RR at TP).
+    dry_run_spread_pips: float = Field(default=1.5, ge=0)
+    dry_run_slippage_pips: float = Field(default=0.0, ge=0)
+    # Dry-run / paper limits only (live DEMO orders keep risk_per_trade_pct / max_trades_per_day / max_daily_loss_r).
+    dry_run_max_trades_per_day: int = Field(default=5, ge=1)
+    dry_run_risk_per_trade_pct: float = Field(default=1.0, gt=0)
+    dry_run_daily_stop_pct: float = Field(default=5.0, gt=0)
+    """Halt new dry-run entries when realized R × risk_pct reaches −this % of balance (demo_lab: 5%)."""
 
     check_lock_file = field_validator("lock_file")(_v_path)
     check_trades_csv = field_validator("trades_csv")(_v_path)
     check_daily_summary_dir = field_validator("daily_summary_dir")(_v_path)
     check_state_file = field_validator("state_file")(_v_path)
     check_equity_curve_file = field_validator("equity_curve_file")(_v_path)
+
+
+class NyResearchCfg(_Section):
+    """New York Israel-session research lab (train/validation/hold-out; separate from London freeze)."""
+
+    session_name: str = "ny_israel"
+    """``range_breakout.sessions`` key: pre-NY range + entry window (Israel clocks by default)."""
+    train_fraction: float = Field(default=0.6, gt=0, lt=1)
+    validation_fraction: float = Field(default=0.2, gt=0, lt=1)
+    min_trades_train_val: int = Field(default=150, ge=1)
+    """Reject a preset unless train+validation trades reach this count."""
+    reports_dir: str = "reports/ny"
+    candidates: list[str] = Field(default_factory=list)
+    """Small candidate list (max ~6). Names must exist under ``range_breakout.presets``."""
+
+    check_reports_dir = field_validator("reports_dir")(_v_path)
+
+    @model_validator(mode="after")
+    def _fractions(self) -> "NyResearchCfg":
+        if self.train_fraction + self.validation_fraction >= 1.0 - 1e-9:
+            raise ValueError("ny_research train+validation fractions must leave a positive hold-out remainder")
+        if len(self.candidates) > 6:
+            raise ValueError("ny_research.candidates: keep the search small (max 6 presets)")
+        if not self.candidates:
+            raise ValueError("ny_research.candidates must list at least one preset")
+        return self
 
 
 class ExamplesCfg(_Section):
@@ -752,6 +786,7 @@ class Config(_Section):
     study: StudyCfg
     range_breakout: RangeBreakoutCfg
     demo_run: DemoRunCfg = Field(default_factory=DemoRunCfg)
+    ny_research: NyResearchCfg
     presets: dict[str, PresetCfg]
 
     _root: Path = PrivateAttr(default_factory=Path.cwd)

@@ -117,6 +117,10 @@ def format_demo_report(
         period_label = "demo-run (last 7 days)"
 
     n, win_rate, avg_r, total_r, max_dd = _close_stats(closes)
+    paper_n = 0
+    if not closes.empty and "dry_run" in closes.columns:
+        dry_col = closes["dry_run"].fillna("").astype(str).str.strip()
+        paper_n = int(dry_col.isin(("1", "True", "true")).sum())
 
     png = equity_path or cfg.resolve_path(demo.equity_curve_file)
     written = write_equity_curve_png(closes, png) if weekly or equity_path is not None else None
@@ -135,7 +139,7 @@ def format_demo_report(
 
     title = "DEMO-RUN WEEKLY REPORT" if weekly else "DEMO-RUN REPORT"
     lines = [
-        f"{title} (live DEMO closes vs frozen hold-out reference)",
+        f"{title} (live DEMO + dry-run paper closes vs frozen hold-out reference)",
         f"log: {path}",
         "",
         f"{'period':<28}  {'trades':>7}  {'win%':>7}  {'avg R':>8}  {'total R':>8}  {'max DD R':>9}",
@@ -152,6 +156,8 @@ def format_demo_report(
         "Hold-out numbers are the frozen reference (200 trades, avg +0.039R, win 45%); they are not retuned here.",
         "DEMO guard unchanged; this report never places orders.",
     ]
+    if paper_n:
+        lines.append(f"dry-run / paper closes included: {paper_n} of {n}")
     if weekly or written is not None:
         lines.append(f"equity curve: {written if written is not None else png} (missing if no closes / matplotlib)")
     return "\n".join(lines)

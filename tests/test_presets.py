@@ -85,7 +85,16 @@ def test_risk_is_identical_in_strict_medium_and_loose_and_demo_lab_is_as_specifi
 
 def test_demo_lab_filters_equal_loose_and_only_risk_differs_from_loose(base_cfg) -> None:
     changed = {key for key, _, _ in preset_diff(apply_preset(base_cfg, "loose"), apply_preset(base_cfg, "demo_lab"))}
-    assert changed == {f"risk.{k}" for k in RISK_KEYS}
+    # demo_run dry-run keys may appear only when they differ from base defaults.
+    assert {f"risk.{k}" for k in RISK_KEYS} <= changed
+    assert all(k.startswith("risk.") or k.startswith("demo_run.dry_run_") for k in changed)
+    lab = apply_preset(base_cfg, "demo_lab").demo_run
+    assert lab.dry_run_max_trades_per_day == 5
+    assert lab.dry_run_risk_per_trade_pct == pytest.approx(1.0)
+    assert lab.dry_run_daily_stop_pct == pytest.approx(5.0)
+    # Live DEMO order caps stay on the non-dry-run fields.
+    assert lab.max_trades_per_day == base_cfg.demo_run.max_trades_per_day
+    assert lab.risk_per_trade_pct == base_cfg.demo_run.risk_per_trade_pct
 
 
 def test_medium_sits_between_strict_and_loose_on_each_relaxation(base_cfg) -> None:

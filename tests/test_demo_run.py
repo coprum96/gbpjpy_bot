@@ -99,9 +99,14 @@ def test_sl_pips_from_fill_uses_price_distance() -> None:
 
 def test_kill_switch_halts_after_max_consecutive_losses_and_daily_r(base_cfg, tmp_path) -> None:
     runner = _runner(base_cfg, tmp_path)
+    # Live DEMO caps stay on demo_run.max_*; dry-run uses dry_run_* (demo_lab posture).
     assert runner.demo.max_trades_per_day == 6
     assert runner.demo.max_consecutive_losses == 4
     assert runner.demo.max_daily_loss_r == 5.0
+    assert runner.dry_run is True
+    assert runner._limit_max_trades() == 5
+    assert runner._limit_risk_pct() == pytest.approx(1.0)
+    assert runner._limit_max_daily_loss_r() == pytest.approx(5.0)
     runner.state = DemoDayState(day="2024-02-06", consecutive_losses=4, realized_r=-1.0, ended_reason="")
     assert runner._day_blocked() is not None
     runner.state = DemoDayState(day="2024-02-06", consecutive_losses=3, realized_r=-1.0, ended_reason="")
@@ -110,10 +115,26 @@ def test_kill_switch_halts_after_max_consecutive_losses_and_daily_r(base_cfg, tm
     assert "daily loss" in (runner._day_blocked() or "")
     runner.state = DemoDayState(day="2024-02-06", consecutive_losses=0, realized_r=-4.9, ended_reason="")
     assert runner._day_blocked() is None
-    runner.state = DemoDayState(day="2024-02-06", trades=6, ended_reason="")
+    runner.state = DemoDayState(day="2024-02-06", trades=5, ended_reason="")
     assert "trades today" in (runner._day_blocked() or "")
+    runner.state = DemoDayState(day="2024-02-06", trades=4, ended_reason="")
+    assert runner._day_blocked() is None
+
+
+def test_live_demo_limits_unchanged_when_not_dry_run(base_cfg, tmp_path) -> None:
+    cfg = Config.model_validate(base_cfg.model_dump(mode="python"))
+    cfg._root = tmp_path
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    broker, _ = make_broker(cfg)
+    broker.connect()
+    runner = DemoRunner(cfg, broker, dry_run=False, preset_name="trend_m15_ema50")
+    assert runner._limit_max_trades() == 6
+    assert runner._limit_risk_pct() == pytest.approx(0.5)
+    assert runner._limit_max_daily_loss_r() == pytest.approx(5.0)
     runner.state = DemoDayState(day="2024-02-06", trades=5, ended_reason="")
     assert runner._day_blocked() is None
+    runner.state = DemoDayState(day="2024-02-06", trades=6, ended_reason="")
+    assert "trades today" in (runner._day_blocked() or "")
 
 
 def test_demo_report_prints_holdout_reference(base_cfg, tmp_path) -> None:
@@ -143,6 +164,9 @@ def test_config_loads_demo_run_section(base_cfg) -> None:
     assert base_cfg.demo_run.max_consecutive_losses == 4
     assert base_cfg.demo_run.disconnect_alert_minutes == 2.0
     assert base_cfg.demo_run.news_label_minutes == 60
+    assert base_cfg.demo_run.dry_run_max_trades_per_day == 5
+    assert base_cfg.demo_run.dry_run_risk_per_trade_pct == pytest.approx(1.0)
+    assert base_cfg.demo_run.dry_run_daily_stop_pct == pytest.approx(5.0)
 
 
 def _runner(base_cfg, tmp_path) -> DemoRunner:

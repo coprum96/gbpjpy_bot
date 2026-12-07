@@ -19,7 +19,18 @@ from gbpjpy_bot.config import Config, apply_overrides
 STRICT = "strict"
 
 PRESET_ALLOWED_SECTIONS = frozenset(
-    {"trend", "psy_zones", "m5_confirmation", "m1_trigger", "no_chase_rule", "stop_loss", "take_profit", "spread", "risk"}
+    {
+        "trend",
+        "psy_zones",
+        "m5_confirmation",
+        "m1_trigger",
+        "no_chase_rule",
+        "stop_loss",
+        "take_profit",
+        "spread",
+        "risk",
+        "demo_run",  # dry-run paper limits only (live DEMO order caps stay on demo_run.max_* / risk_per_trade_pct)
+    }
 )
 """Config sections a preset may override."""
 

@@ -362,6 +362,14 @@ range_breakout:
       entry_start: "15:30"
       entry_end: "19:00"
       close_at: "22:00"
+    # NY research (Israel clocks; DST via Asia/Jerusalem). Entry window 15:00-20:00 is a parameter.
+    ny_israel:
+      name: ny_israel
+      range_start: "13:00"            # pre-NY range (parameter)
+      range_end: "15:00"
+      entry_start: "15:00"            # New York session window start (parameter)
+      entry_end: "20:00"              # New York session window end (parameter)
+      close_at: "20:00"
     # US cash open (DST-safe): range/entry/close in America/New_York local time.
     ny_cash_15:
       name: ny_cash_15
@@ -457,6 +465,42 @@ range_breakout:
     ny_trend_london_dir_rr_1_0:
       description: "ny_trend_london_dir with take-profit at 1.0R."
       overrides: {"sessions_enabled": ["ny_cash_15"], "require_london_same_direction": true, "fixed_r": 1.0}
+    # --- NY research candidates (Israel 15:00-20:00; research_ny_* prefix; NOT part of ny_lab) ---
+    research_ny_orb:
+      description: "Pre-NY range breakout (13:00-15:00 Israel), entry 15:00-20:00, TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "breakout", "fixed_r": 1.5}
+    research_ny_orb_trend:
+      description: "Pre-NY ORB + M15 EMA(50) slope filter; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "breakout", "fixed_r": 1.5, "trend_filter.enabled": true}
+    research_ny_pullback_london:
+      description: "Pullback/retest continuation only in London same-day breakout direction; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "retest", "fixed_r": 1.5, "require_london_same_direction": true}
+    research_ny_breakout_london:
+      description: "Pre-NY breakout filtered to London same-day direction; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "breakout", "fixed_r": 1.5, "require_london_same_direction": true}
+    research_ny_sweep:
+      description: "Liquidity sweep+return (fade): stop beyond sweep wick, TP 1.5R. Re-test of fade under these rules (not trusted ny_fade)."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "fade", "fixed_r": 1.5}
+    research_ny_sweep_trend:
+      description: "Sweep+return fade with M15 EMA(50) slope filter; TP 1.5R."
+      overrides: {"sessions_enabled": ["ny_israel"], "entry_style": "fade", "fixed_r": 1.5, "trend_filter.enabled": true}
+
+# ----------------------------------------------------------------------------------------------------------------
+# NY RESEARCH: Israel NY window, chronological 60/20/20, small candidate set (overfitting control).
+# Train+validation selection only. Hold-out via ``ny-holdout`` once per frozen preset (separate lock).
+ny_research:
+  session_name: "ny_israel"
+  train_fraction: 0.6
+  validation_fraction: 0.2
+  min_trades_train_val: 150
+  reports_dir: "reports/ny"
+  candidates:
+    - research_ny_orb
+    - research_ny_orb_trend
+    - research_ny_pullback_london
+    - research_ny_breakout_london
+    - research_ny_sweep
+    - research_ny_sweep_trend
 
 # ----------------------------------------------------------------------------------------------------------------
 # DEMO-RUN: live DEMO execution of a frozen range-breakout preset (``python -m gbpjpy_bot demo-run``).
@@ -485,15 +529,22 @@ demo_run:
   holdout_trades: 200                 # printed by demo-report (reference only; not retuned)
   holdout_avg_r: 0.039
   holdout_win_rate_pct: 45.0
+  dry_run_spread_pips: 1.5            # paper-trading friction vs 1R (with dry_run_slippage_pips)
+  dry_run_slippage_pips: 0.0
+  # Dry-run / paper only (live DEMO keeps risk_per_trade_pct / max_trades_per_day / max_daily_loss_r above).
+  # Matches demo_lab risk posture; overridable via presets (demo_run.* keys).
+  dry_run_max_trades_per_day: 5
+  dry_run_risk_per_trade_pct: 1.0
+  dry_run_daily_stop_pct: 5.0         # stop new paper entries at about -5% equity (R × risk_pct)
 
 # ----------------------------------------------------------------------------------------------------------------
 # PRESETS: named sets of overrides on top of the settings above.  Select one with `python -m gbpjpy_bot --preset NAME ...`
 # (any command); `python -m gbpjpy_bot presets [--all]` prints exactly what each one changes against `strict`.
 #
 # * `strict` is the settings above, untouched (it must have no overrides).
-# * Only strategy filters and risk numbers can be overridden (see presets.PRESET_ALLOWED_SECTIONS).  Nothing here can
-#   touch the broker layer, the session windows or checklist.required_passes: the DEMO guard is hard-coded in
-#   broker/mt5_broker.py and no preset can switch it off.
+# * Only strategy filters, risk numbers, and demo_run dry-run paper limits can be overridden
+#   (see presets.PRESET_ALLOWED_SECTIONS).  Nothing here can touch the broker layer, the session windows or
+#   checklist.required_passes: the DEMO guard is hard-coded in broker/mt5_broker.py and no preset can switch it off.
 # * medium / loose / demo_lab VALUES ARE PROVISIONAL.  They follow the funnel of the FIRST 70% of the data (strict), in the
 #   order of what it cut most; they were fixed before any preset result was seen, and the last 30% was not used.
 #   What the first-70% funnel showed (strict): 209 candidates from 346,531 decision instants (133 distinct engulfing
@@ -545,6 +596,10 @@ presets:
       "risk.daily_loss_limit_pct": 5.0
       "risk.max_consecutive_stops": 1000      # "2 stops in a row" rule off (a day has at most 5 trades anyway)
       "risk.max_trades_per_day": 5
+      # demo-run --dry-run paper limits (live demo-run orders keep demo_run.max_* unchanged)
+      "demo_run.dry_run_max_trades_per_day": 5
+      "demo_run.dry_run_risk_per_trade_pct": 1.0
+      "demo_run.dry_run_daily_stop_pct": 5.0
 
   # ---- single-relaxation experiments (ladder) -------------------------------------------------------------------------
   a_retouch_1:

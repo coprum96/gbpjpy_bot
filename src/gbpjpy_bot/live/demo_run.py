@@ -178,13 +178,18 @@ class DemoDayState:
     realized_r: float = 0.0
     ended_reason: str = ""
     traded_signal_keys: list[str] = field(default_factory=list)
+    """Processed-signal registry: acted on, permanently skipped, or logged once (e.g. stale)."""
     open_ticket: int = 0
     open_risk_usd: float = 0.0
     open_entry: float = 0.0
     open_sl: float = 0.0
+    open_tp: float = 0.0
     open_direction: str = ""
     open_lot: float = 0.0
     open_time: str = ""  # ISO UTC of fill — for duration in close Telegram
+    open_rr: float = 0.0  # planned RR at entry (dry-run TP R); live also stores in ticket_meta
+    next_virtual_ticket: int = -1
+    """Monotonic negative id allocator for dry-run paper tickets (survives day rolls)."""
     last_entry_bar_close: str = ""
     """Gate key: close-time value of the last processed entry-timeframe (M5) bar."""
     # Persisted across Israel day rolls and restarts — never re-book these tickets.
@@ -196,6 +201,58 @@ class DemoDayState:
     lifetime_closes: int = 0
     lifetime_wins: int = 0
     lifetime_r: float = 0.0
+
+
+def virtual_m5_exit(
+    direction: str,
+    sl: float,
+    tp: float,
+    highs: Any,
+    lows: Any,
+    *,
+    spread_price: float = 0.0,
+) -> Optional[tuple[float, str]]:
+    """Walk closed M5 OHLC; SL wins if both touch in the same candle.
+
+    ``highs`` / ``lows`` are sequences aligned in time order (bars after entry).
+    Shorts shift by ``spread_price`` (ask = bid + spread), matching the backtest.
+    Returns ``(exit_price, reason)`` with reason ``\"sl\"`` or ``\"tp\"``, or ``None``.
+    """
+    long = direction == "long"
+    spr = max(0.0, float(spread_price))
+    for high, low in zip(highs, lows):
+        hi = float(high)
+        lo = float(low)
+        if long:
+            sl_hit = lo <= sl + _EPS
+            tp_hit = hi >= tp - _EPS
+        else:
+            sl_hit = hi + spr >= sl - _EPS
+            tp_hit = lo + spr <= tp + _EPS
+        if sl_hit:
+            return float(sl), "sl"
+        if tp_hit:
+            return float(tp), "tp"
+    return None
+
+
+def virtual_r_multiple(
+    reason: str,
+    *,
+    rr: float,
+    sl_pips: float,
+    spread_pips: float,
+    slippage_pips: float,
+) -> float:
+    """Paper R: -1 at SL, +RR at TP, minus configurable spread/slippage in R units."""
+    cost = 0.0
+    if sl_pips > _EPS:
+        cost = (max(0.0, spread_pips) + max(0.0, slippage_pips)) / sl_pips
+    if reason == "sl":
+        return -1.0 - cost
+    if reason == "tp":
+        return float(rr) - cost
+    raise ValueError(f"unsupported virtual exit reason {reason!r}")
 
 
 def compute_demo_lot(balance: float, sl_pips: float, spec: SymbolSpec, risk_pct: float) -> tuple[bool, float, float, str]:
@@ -516,9 +573,12 @@ class DemoRunner:
             "open_risk_usd": self.state.open_risk_usd,
             "open_entry": self.state.open_entry,
             "open_sl": self.state.open_sl,
+            "open_tp": self.state.open_tp,
             "open_direction": self.state.open_direction,
             "open_lot": self.state.open_lot,
             "open_time": self.state.open_time,
+            "open_rr": self.state.open_rr,
+            "next_virtual_ticket": self.state.next_virtual_ticket,
             "last_entry_bar_close": self.state.last_entry_bar_close,
             "ticket_risk_usd": dict(self.state.ticket_risk_usd),
             "ticket_meta": {k: dict(v) for k, v in self.state.ticket_meta.items()},
@@ -533,13 +593,40 @@ class DemoRunner:
         logger.info("demo-run new Israel day %s (booked tickets kept: %d)", key, len(booked))
 
     # ---------------------------------------------------------------- risk
+    def _limit_max_trades(self) -> int:
+        """Dry-run uses paper caps; live DEMO keeps ``demo_run.max_trades_per_day``."""
+        if self.dry_run:
+            return int(self.demo.dry_run_max_trades_per_day)
+        return int(self.demo.max_trades_per_day)
+
+    def _limit_risk_pct(self) -> float:
+        if self.dry_run:
+            return float(self.demo.dry_run_risk_per_trade_pct)
+        return float(self.demo.risk_per_trade_pct)
+
+    def _limit_max_daily_loss_r(self) -> float:
+        """Live: ``max_daily_loss_r``. Dry-run: ``daily_stop_pct / risk_pct`` (e.g. 5% / 1% = 5R)."""
+        if not self.dry_run:
+            return float(self.demo.max_daily_loss_r)
+        risk = float(self.demo.dry_run_risk_per_trade_pct)
+        if risk <= _EPS:
+            return float(self.demo.max_daily_loss_r)
+        return float(self.demo.dry_run_daily_stop_pct) / risk
+
     def _day_blocked(self) -> Optional[str]:
         if self.state.ended_reason:
             return self.state.ended_reason
-        if self.state.trades >= self.demo.max_trades_per_day:
-            return f"{self.state.trades} trades today (max {self.demo.max_trades_per_day})"
-        if self.state.realized_r <= -self.demo.max_daily_loss_r + _EPS:
-            return f"daily loss {self.state.realized_r:+.2f}R reached -{self.demo.max_daily_loss_r:g}R"
+        max_trades = self._limit_max_trades()
+        if self.state.trades >= max_trades:
+            return f"{self.state.trades} trades today (max {max_trades})"
+        max_loss_r = self._limit_max_daily_loss_r()
+        if self.state.realized_r <= -max_loss_r + _EPS:
+            if self.dry_run:
+                return (
+                    f"daily loss {self.state.realized_r:+.2f}R "
+                    f"(−{self.demo.dry_run_daily_stop_pct:g}% stop / {self.demo.dry_run_risk_per_trade_pct:g}% risk)"
+                )
+            return f"daily loss {self.state.realized_r:+.2f}R reached -{max_loss_r:g}R"
         if self.state.consecutive_losses >= self.demo.max_consecutive_losses:
             return f"{self.state.consecutive_losses} consecutive losses (max {self.demo.max_consecutive_losses})"
         return None
@@ -698,15 +785,20 @@ class DemoRunner:
         self._clear_open_if_ticket(closed.ticket)
         blocked = None
         kill_reason = ""
+        max_trades = self._limit_max_trades()
+        max_loss_r = self._limit_max_daily_loss_r()
         if self.state.consecutive_losses >= self.demo.max_consecutive_losses:
             blocked = f"{self.state.consecutive_losses} consecutive losses"
             kill_reason = f"{self.demo.max_consecutive_losses} убытка подряд"
-        elif self.state.realized_r <= -self.demo.max_daily_loss_r + _EPS:
-            blocked = f"daily loss {self.state.realized_r:+.2f}R (max -{self.demo.max_daily_loss_r:g}R)"
-            kill_reason = f"лимит −{self.demo.max_daily_loss_r:g}R за день"
-        elif self.state.trades >= self.demo.max_trades_per_day:
+        elif self.state.realized_r <= -max_loss_r + _EPS:
+            blocked = f"daily loss {self.state.realized_r:+.2f}R (max -{max_loss_r:g}R)"
+            if self.dry_run:
+                kill_reason = f"лимит −{self.demo.dry_run_daily_stop_pct:g}% за день"
+            else:
+                kill_reason = f"лимит −{max_loss_r:g}R за день"
+        elif self.state.trades >= max_trades:
             # trades already counted on entry; surface if we somehow close into the cap
-            kill_reason = f"{self.demo.max_trades_per_day} сделок за день"
+            kill_reason = f"{max_trades} сделок за день"
         if blocked and not self.state.ended_reason:
             self.state.ended_reason = blocked
             self._log(now, "day_halt", reason=blocked, r_multiple=r_mult, balance=balance, dry_run=self.dry_run)
@@ -747,7 +839,7 @@ class DemoRunner:
                     duration=duration,
                     day_r=self.state.realized_r,
                     trades_today=self.state.trades,
-                    max_trades=int(self.demo.max_trades_per_day),
+                    max_trades=int(self._limit_max_trades()),
                     when=now.to_pydatetime(),
                 )
             )
@@ -763,9 +855,161 @@ class DemoRunner:
         self.state.open_risk_usd = 0.0
         self.state.open_entry = 0.0
         self.state.open_sl = 0.0
+        self.state.open_tp = 0.0
         self.state.open_direction = ""
         self.state.open_lot = 0.0
         self.state.open_time = ""
+        self.state.open_rr = 0.0
+
+    def _alloc_virtual_ticket(self) -> int:
+        """Monotonic negative ticket ids for dry-run paper positions (never collide with MT5)."""
+        ticket = int(self.state.next_virtual_ticket)
+        if ticket >= 0:
+            ticket = -1
+        self.state.next_virtual_ticket = ticket - 1
+        return ticket
+
+    def _virtual_position(self) -> Optional[Position]:
+        if not self.dry_run or not self.state.open_ticket:
+            return None
+        try:
+            opened = pd.Timestamp(self.state.open_time) if self.state.open_time else pd.Timestamp.now(tz="UTC")
+        except (ValueError, TypeError):
+            opened = pd.Timestamp.now(tz="UTC")
+        if opened.tzinfo is None:
+            opened = opened.tz_localize("UTC")
+        return Position(
+            int(self.state.open_ticket),
+            self.state.open_direction or "long",  # type: ignore[arg-type]
+            float(self.state.open_lot),
+            float(self.state.open_entry),
+            float(self.state.open_sl),
+            float(self.state.open_tp),
+            opened,
+            self.magic,
+            self.comment,
+        )
+
+    def _open_positions(self) -> list[Position]:
+        """Broker positions, or the dry-run virtual position when paper-trading."""
+        live = self._positions()
+        if live:
+            return live
+        virtual = self._virtual_position()
+        return [virtual] if virtual is not None else []
+
+    def _mark_signal_processed(self, key: str) -> None:
+        if key and key not in self.state.traded_signal_keys:
+            self.state.traded_signal_keys.append(key)
+
+    def _register_virtual_close(
+        self,
+        *,
+        now: pd.Timestamp,
+        exit_price: float,
+        reason: str,
+        r_mult: float,
+        balance: float,
+    ) -> None:
+        """Book a dry-run paper close through the same kill-switch path as live.
+
+        ``now`` is wall-clock (day roll / booking day). Do not pass a historical bar
+        close here — that can roll the day state backwards.
+        """
+        ticket = int(self.state.open_ticket)
+        if ticket == 0 or ticket in self.state.booked_close_tickets:
+            return
+        risk_usd = float(self.state.open_risk_usd)
+        if risk_usd <= _EPS:
+            risk_usd = float(self.state.ticket_risk_usd.get(str(ticket), 0.0) or 0.0)
+        pnl = r_mult * risk_usd if risk_usd > _EPS else 0.0
+        try:
+            opened = pd.Timestamp(self.state.open_time) if self.state.open_time else now
+        except (ValueError, TypeError):
+            opened = now
+        if opened.tzinfo is None:
+            opened = opened.tz_localize("UTC")
+        closed = ClosedTrade(
+            ticket=ticket,
+            direction=self.state.open_direction or "long",  # type: ignore[arg-type]
+            volume=float(self.state.open_lot),
+            price_open=float(self.state.open_entry),
+            price_close=float(exit_price),
+            pnl_usd=float(pnl),
+            time_open=opened,
+            time_close=now,
+            reason=reason,
+        )
+        self._register_close(closed, risk_usd, now, balance)
+
+    def _resolve_virtual_on_m5(self, now: pd.Timestamp, m1: pd.DataFrame, balance: float) -> None:
+        """Walk closed M5 bars since entry and close on SL/TP (SL wins ties)."""
+        if not self.dry_run or not self.state.open_ticket:
+            return
+        if m1 is None or m1.empty:
+            return
+        if self.state.open_entry <= _EPS or self.state.open_sl <= _EPS or self.state.open_tp <= _EPS:
+            return
+        try:
+            entry_time = pd.Timestamp(self.state.open_time) if self.state.open_time else None
+        except (ValueError, TypeError):
+            entry_time = None
+        if entry_time is None:
+            return
+        if entry_time.tzinfo is None:
+            entry_time = entry_time.tz_localize("UTC")
+        entry_tf = self._rb.entry_timeframe
+        m5 = resample_ohlcv(m1, entry_tf)
+        if m5.empty:
+            return
+        bar_delta = timeframe_delta(entry_tf)
+        direction = self.state.open_direction or "long"
+        spread_price = float(self.demo.dry_run_spread_pips) * float(self.cfg.instrument.pip_size)
+        hit: Optional[tuple[float, str]] = None
+        for open_ts, row in m5.iterrows():
+            bar_close = pd.Timestamp(open_ts) + bar_delta
+            if bar_close.tzinfo is None:
+                bar_close = bar_close.tz_localize("UTC")
+            if bar_close <= entry_time or bar_close > now:
+                continue
+            hit = virtual_m5_exit(
+                direction,
+                self.state.open_sl,
+                self.state.open_tp,
+                [float(row["high"])],
+                [float(row["low"])],
+                spread_price=spread_price,
+            )
+            if hit is not None:
+                break
+        if hit is None:
+            return
+        exit_price, reason = hit
+        sl_pips = sl_pips_from_fill(
+            direction,
+            self.state.open_entry,
+            self.state.open_sl,
+            self.cfg.instrument.pip_size,
+        )
+        rr = float(self.state.open_rr)
+        if rr <= _EPS:
+            meta = self.state.ticket_meta.get(str(self.state.open_ticket)) or {}
+            rr = float(meta.get("rr") or 0.0)
+        r_mult = virtual_r_multiple(
+            reason,
+            rr=rr,
+            sl_pips=sl_pips,
+            spread_pips=float(self.demo.dry_run_spread_pips),
+            slippage_pips=float(self.demo.dry_run_slippage_pips),
+        )
+        # Book on wall-clock ``now`` so day roll / kill-switch stay on the current Israel day.
+        self._register_virtual_close(
+            now=now,
+            exit_price=exit_price,
+            reason=reason,
+            r_mult=r_mult,
+            balance=balance,
+        )
 
     # ---------------------------------------------------------------- signals (backtest path)
     def _session_day_utc_bounds(self, now: pd.Timestamp, start_clock, end_clock) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -845,16 +1089,76 @@ class DemoRunner:
         pips = ((exit_price - entry) if direction == "long" else (entry - exit_price)) / self.cfg.instrument.pip_size
         return pips * spec.pip_value_per_lot * lot
 
-    def _force_flat_if_needed(self, now: pd.Timestamp, positions: list[Position], balance: float) -> None:
+    def _force_flat_if_needed(
+        self,
+        now: pd.Timestamp,
+        positions: list[Position],
+        balance: float,
+        m1: Optional[pd.DataFrame] = None,
+    ) -> None:
         day = now.tz_convert(self.israel).date()
         zone = get_zoneinfo(self._session.timezone or self._rb.timezone)
         close_at = pd.Timestamp(datetime.combine(day, self._session.close_at), tz=zone).tz_convert("UTC")
+        if self.dry_run:
+            # Paper position: flatten at last bid/ask; never touch the broker.
+            if not self.state.open_ticket:
+                return
+            # Close at London end, or on restart outside the window with a leftover virtual.
+            if now < close_at and self._in_london_window(now):
+                return
+            # Prefer SL/TP from closed M5 since entry before market flatten (restart / session end).
+            if m1 is not None and not m1.empty:
+                self._resolve_virtual_on_m5(now, m1, balance)
+            if not self.state.open_ticket:
+                return
+            spread_pips, bid, ask = self._spread_pips()
+            direction = self.state.open_direction or "long"
+            exit_price = float(bid if direction == "long" else ask)
+            if exit_price <= _EPS:
+                if m1 is not None and not m1.empty:
+                    exit_price = float(m1["close"].iloc[-1])
+                else:
+                    logger.error("demo-run paper session_close: no valid tick/M1 price; leaving virtual open")
+                    return
+            risk_usd = float(self.state.open_risk_usd)
+            if risk_usd <= _EPS:
+                risk_usd = float(self.state.ticket_risk_usd.get(str(self.state.open_ticket), 0.0) or 0.0)
+            try:
+                spec = self.broker.symbol_spec(self.symbol)
+            except BrokerError:
+                spec = SymbolSpec(0.01, 0.01, 100.0, self.cfg.broker.pip_value_fallback_usd_per_lot)
+            pnl = self._pnl_usd(direction, float(self.state.open_entry), exit_price, float(self.state.open_lot), spec)
+            sl_pips = sl_pips_from_fill(
+                direction, float(self.state.open_entry), float(self.state.open_sl), self.cfg.instrument.pip_size
+            )
+            # Bid/ask exit already embeds spread; only subtract configurable slippage here.
+            slip = float(self.demo.dry_run_slippage_pips)
+            friction = (slip / sl_pips) if sl_pips > _EPS else 0.0
+            r_mult = (pnl / risk_usd if risk_usd > _EPS else 0.0) - friction
+            self._log(
+                now,
+                "force_close",
+                reason="session_close",
+                direction=direction,
+                price=exit_price,
+                lot=float(self.state.open_lot),
+                ticket=int(self.state.open_ticket),
+                r_multiple=r_mult,
+                balance=balance,
+                dry_run=True,
+                spread_pips=spread_pips,
+            )
+            self._register_virtual_close(
+                now=now,
+                exit_price=exit_price,
+                reason="manual",
+                r_mult=r_mult,
+                balance=balance,
+            )
+            return
         if now < close_at:
             return
         for pos in positions:
-            if self.dry_run:
-                self.log.write(now, "force_close_skipped", reason="dry-run", ticket=pos.ticket, dry_run=True, balance=balance)
-                continue
             ensure_demo_account(self.broker)
             result = self.broker.close_position(pos, comment="session_close")
             if not result.ok:
@@ -968,7 +1272,7 @@ class DemoRunner:
                 dry_run=self.dry_run,
             )
             return True, "bad_sl"  # no point retrying — log only
-        ok, lot, risk_usd, size_reason = compute_demo_lot(balance, sl_pips, spec, self.demo.risk_per_trade_pct)
+        ok, lot, risk_usd, size_reason = compute_demo_lot(balance, sl_pips, spec, self._limit_risk_pct())
         if not ok:
             self.log.write(
                 now,
@@ -999,34 +1303,65 @@ class DemoRunner:
             news_label=news,
         )
         if self.dry_run:
+            # Paper fill: persist a virtual position (no broker order). Live path unchanged below.
+            ticket = self._alloc_virtual_ticket()
+            fill_price = float(expected_fill)
+            slip = slippage_pips(signal.direction, planned, fill_price, self.cfg.instrument.pip_size)
+            actual_sl_pips = sl_pips_from_fill(signal.direction, fill_price, signal.sl, self.cfg.instrument.pip_size)
+            actual_risk = lot * actual_sl_pips * spec.pip_value_per_lot if actual_sl_pips > _EPS else risk_usd
+            rr = float(getattr(signal, "rr", 0.0) or 0.0)
             self.log.write(
                 now,
                 "order_dry_run",
-                reason=f"attempt {attempt}: dry-run not sent",
+                reason=f"attempt {attempt}: dry-run paper open ticket={ticket}",
                 direction=signal.direction,
-                price=expected_fill,
+                price=fill_price,
                 spread_pips=spread_pips,
                 sl=signal.sl,
                 tp=signal.tp,
                 lot=lot,
+                ticket=ticket,
                 planned_entry=planned,
+                fill_price=fill_price,
+                slip_pips=slip,
                 spread_at_entry=spread_pips,
                 balance=balance,
                 dry_run=True,
                 news_label=news,
             )
-            # Dry-run still shows the entry Telegram so operators can preview sizing.
+            self.state.open_ticket = ticket
+            self.state.open_risk_usd = float(actual_risk)
+            self.state.open_entry = fill_price
+            self.state.open_sl = float(signal.sl)
+            self.state.open_tp = float(signal.tp)
+            self.state.open_direction = signal.direction
+            self.state.open_lot = float(lot)
+            self.state.open_time = now.isoformat()
+            self.state.open_rr = rr
+            tkey = str(ticket)
+            self.state.ticket_risk_usd[tkey] = float(actual_risk)
+            self.state.ticket_meta[tkey] = {
+                "entry": float(fill_price),
+                "sl": float(signal.sl),
+                "tp": float(signal.tp),
+                "lot": float(lot),
+                "direction": signal.direction,
+                "time": now.isoformat(),
+                "rr": rr,
+                "virtual": True,
+            }
+            self._save_state()
             self._notify(
                 msg_entry(
                     direction=signal.direction,
                     symbol=self.symbol,
-                    price=expected_fill,
+                    price=fill_price,
                     sl=float(signal.sl),
                     tp=float(signal.tp),
                     lot=lot,
-                    risk_usd=risk_usd,
+                    risk_usd=actual_risk,
                     risk_r=1.0,
-                    rr=float(getattr(signal, "rr", 0.0) or 0.0),
+                    rr=rr,
                     when=now.to_pydatetime(),
                 )
             )
@@ -1116,14 +1451,17 @@ class DemoRunner:
         self.state.open_risk_usd = actual_risk
         self.state.open_entry = fill_price
         self.state.open_sl = signal.sl
+        self.state.open_tp = float(signal.tp)
         self.state.open_direction = signal.direction
         self.state.open_lot = fill_volume
         self.state.open_time = now.isoformat()
+        self.state.open_rr = float(getattr(signal, "rr", 0.0) or 0.0)
         tkey = str(result.ticket)
         self.state.ticket_risk_usd[tkey] = float(actual_risk)
         self.state.ticket_meta[tkey] = {
             "entry": float(fill_price),
             "sl": float(signal.sl),
+            "tp": float(signal.tp),
             "lot": float(fill_volume),
             "direction": signal.direction,
             "time": now.isoformat(),
@@ -1151,10 +1489,15 @@ class DemoRunner:
         if blocked:
             self._skip(now, "kill-switch", blocked, balance=balance)
             return
-        if self._positions():
+        if self._open_positions():
             self.log.write(now, "no_entry", reason="position already open (magic)", balance=balance, dry_run=self.dry_run)
             return
         signal, reason = self._evaluate_signal(m1, now)
+        if signal is not None:
+            key = signal_key(signal)
+            # Processed-signal registry: handled or skipped once — never re-log stale/lock/m5 spam.
+            if key in self.state.traded_signal_keys:
+                return
         # Dry-run audit: one line per newly closed entry bar while inside the entry window.
         if self.dry_run and self._in_entry_window(now):
             if signal is None:
@@ -1182,6 +1525,7 @@ class DemoRunner:
             else:
                 self.log.write(now, "no_signal", reason=reason, balance=balance, dry_run=self.dry_run)
             return
+        key = signal_key(signal)
         if self._signal_is_stale(signal, now):
             age = self._signal_age(signal, now)
             max_age = timeframe_delta(self._rb.entry_timeframe)
@@ -1196,10 +1540,8 @@ class DemoRunner:
                 tp=signal.tp,
                 balance=balance,
             )
-            return
-        key = signal_key(signal)
-        if key in self.state.traded_signal_keys:
-            self._skip(now, "lock", "signal already acted on", direction=signal.direction, balance=balance)
+            self._mark_signal_processed(key)
+            self._save_state()
             return
         news = self._news_label(now)
         self.log.write(
@@ -1232,13 +1574,14 @@ class DemoRunner:
                 signal = again
             done, status = self._attempt_order(now, signal, balance, spec, attempt)
             if done and status in ("filled", "dry_run"):
-                self.state.traded_signal_keys.append(key)
+                self._mark_signal_processed(key)
                 self.state.trades += 1
-                if self.state.trades >= self.demo.max_trades_per_day and not self.state.ended_reason:
-                    self.state.ended_reason = f"{self.state.trades} trades today (max {self.demo.max_trades_per_day})"
+                max_trades = self._limit_max_trades()
+                if self.state.trades >= max_trades and not self.state.ended_reason:
+                    self.state.ended_reason = f"{self.state.trades} trades today (max {max_trades})"
                     self._notify(
                         msg_kill_switch(
-                            reason=f"{self.demo.max_trades_per_day} сделок за день",
+                            reason=f"{max_trades} сделок за день",
                             when=now.to_pydatetime(),
                         )
                     )
@@ -1246,7 +1589,7 @@ class DemoRunner:
                 return
             if done:
                 # Permanent failure (sizing / bad SL) — mark acted; Telegram once.
-                self.state.traded_signal_keys.append(key)
+                self._mark_signal_processed(key)
                 self._notify(
                     msg_order_not_placed(reason=f"отказ: {status}", when=now.to_pydatetime())
                 )
@@ -1341,7 +1684,7 @@ class DemoRunner:
                 preset=self.preset_name,
                 magic=self.magic,
                 mode=self._mode_label(),
-                risk_pct=float(self.demo.risk_per_trade_pct),
+                risk_pct=float(self._limit_risk_pct()),
             )
         )
         try:
@@ -1362,14 +1705,15 @@ class DemoRunner:
                     self._roll_day(now, info.balance)
                     self._track_session(now)
                     self._sync_closes(now, info.balance)
-                    positions = self._positions()
-                    self._force_flat_if_needed(now, positions, info.balance)
-                    positions = self._positions()
+                    m1 = self.broker.get_m1_candles(self.symbol, self.demo.m1_lookback_bars)
+                    positions = self._open_positions()
+                    # Fetch M1 first so paper session-flat can resolve SL/TP before market close.
+                    self._force_flat_if_needed(now, positions, info.balance, m1=m1)
+                    positions = self._open_positions()
                     self._heartbeat(now, info.balance, positions)
                     # Disconnect alert is independent of heartbeat (2 min vs 5 min).
                     self._check_disconnect_alert(bool(self.broker.is_connected()))
 
-                    m1 = self.broker.get_m1_candles(self.symbol, self.demo.m1_lookback_bars)
                     if m1.empty or len(m1) < 100:
                         self.log.write(now, "no_signal", reason="missing M1 candles", balance=info.balance, dry_run=self.dry_run)
                         time.sleep(self.demo.poll_interval_seconds)
@@ -1384,6 +1728,10 @@ class DemoRunner:
                     last_close = last_open + timeframe_delta(entry_tf)
                     last_key = str(last_close.value)
                     if last_key != self.state.last_entry_bar_close and last_close <= now:
+                        # Paper path: resolve virtual SL/TP on this closed M5 before new entries.
+                        if self.dry_run and self.state.open_ticket:
+                            self._resolve_virtual_on_m5(now, m1, info.balance)
+                            positions = self._open_positions()
                         if not positions:
                             spec = self.broker.symbol_spec(self.symbol)
                             self._maybe_enter(now, m1, info.balance, spec)
@@ -1424,7 +1772,7 @@ class DemoRunner:
                     preset=self.preset_name,
                     magic=self.magic,
                     mode=self._mode_label() + (" · crash" if crashed else ""),
-                    risk_pct=float(self.demo.risk_per_trade_pct),
+                    risk_pct=float(self._limit_risk_pct()),
                 )
             )
             try:
@@ -1461,6 +1809,8 @@ __all__ = [
     "signal_key",
     "slippage_pips",
     "sl_pips_from_fill",
+    "virtual_m5_exit",
+    "virtual_r_multiple",
     "_fmt_opt",
     "_pid_is_alive",
 ]

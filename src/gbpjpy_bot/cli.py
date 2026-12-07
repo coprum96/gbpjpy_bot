@@ -14,6 +14,8 @@ Commands (this step)::
     python -m gbpjpy_bot funnel --presets main             # instants / setups reaching each step, per preset (first 70%)
     python -m gbpjpy_bot range-breakout [--presets ...]    # London/Asian/NY range-breakout lab on the FIRST 70% only
     python -m gbpjpy_bot range-breakout --holdout --preset trend_m15_ema50  # one-shot LAST 30% (lock file; no second run)
+    python -m gbpjpy_bot ny-research                       # NY Israel session: train+validation only (60/20; hold-out locked)
+    python -m gbpjpy_bot ny-holdout --preset NAME          # one-shot NY hold-out (20%); refuse second run per preset
     python -m gbpjpy_bot funnel                            # where the decision instants die (no rule changed)
     python -m gbpjpy_bot paper                             # live engine on a simulated broker (CSV replay, any OS)
     python -m gbpjpy_bot demo-live                         # live engine on an MT5 DEMO account (Windows)
@@ -129,6 +131,26 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--batch-size", type=int, default=3, help="presets per batch; each batch is printed and written to results/ (default 3; ignored with --holdout)")
     rb.add_argument("--no-cache", action="store_true", help="do not read or write cache/range_breakout/ (hold-out never uses the cache)")
     rb.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
+
+    ny_res = sub.add_parser(
+        "ny-research",
+        help="NY Israel-session research on train+validation only (60/20); hold-out untouched; writes reports/ny/",
+    )
+    ny_res.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    ny_res.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
+
+    ny_hold = sub.add_parser(
+        "ny-holdout",
+        help="one-shot NY hold-out (last 20%) for one frozen research preset; per-preset lock; refuse second run",
+    )
+    ny_hold.add_argument(
+        "--preset",
+        dest="ny_holdout_preset",
+        required=True,
+        help="frozen NY research preset to evaluate once on the hold-out",
+    )
+    ny_hold.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
+    ny_hold.add_argument("--accept-data-warnings", action="store_true", help="continue despite data warnings (see study)")
 
     cmp_presets = sub.add_parser("compare-presets", help="study for several presets side by side (same data, same 70/30 split)")
     cmp_presets.add_argument("--csv", type=Path, default=None, help="MT5 export (default: study.csv)")
@@ -405,6 +427,63 @@ def _expand_range_presets(cfg: Config, names: Sequence[str]) -> list[str]:
                 "(or 'all' / 'ny_lab')"
             )
     return list(dict.fromkeys(out))
+
+
+def _cmd_ny_research(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.ny_research import run_ny_research
+
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+
+    def say(message: str) -> None:
+        print(f"  {message}", file=sys.stderr)
+
+    print(
+        "\nNY research on train + validation only "
+        f"({cfg.ny_research.train_fraction * 100:.0f}/"
+        f"{cfg.ny_research.validation_fraction * 100:.0f}; hold-out locked; no live orders) ...",
+        file=sys.stderr,
+    )
+    result = run_ny_research(cfg, m1, notes=notes, progress=say)
+    print()
+    print(result.text)
+    print(f"\nWrote trades CSV: {result.trades_csv}")
+    print(f"Wrote summary:    {result.summary_path}")
+    print(f"Presets tested:   {result.presets_tested}")
+    return EXIT_OK
+
+
+def _cmd_ny_holdout(cfg: Config, args: argparse.Namespace) -> int:
+    from gbpjpy_bot.backtest.ny_research import run_ny_holdout
+    from gbpjpy_bot.backtest.range_breakout_study import HoldoutLockError
+
+    preset = args.ny_holdout_preset
+    if preset not in cfg.range_breakout.presets:
+        print(f"error: unknown preset {preset!r}", file=sys.stderr)
+        return EXIT_ERROR
+    loaded = _load_export(cfg, args)
+    if isinstance(loaded, int):
+        return loaded
+    m1, _text, notes = loaded
+
+    def say(message: str) -> None:
+        print(f"  {message}", file=sys.stderr)
+
+    print(
+        f"\nNY ONE-SHOT HOLD-OUT for frozen preset '{preset}' "
+        "(last 20%; per-preset lock; no live orders) ...",
+        file=sys.stderr,
+    )
+    try:
+        result = run_ny_holdout(cfg, m1, preset, notes=notes, progress=say)
+    except HoldoutLockError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print()
+    print(result.text)
+    return EXIT_OK
 
 
 def _cmd_range_breakout(cfg: Config, args: argparse.Namespace) -> int:
@@ -712,6 +791,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "presets",
             "compare-presets",
             "range-breakout",
+            "ny-research",
+            "ny-holdout",
             "demo-run",
             "demo-report",
             "notify-test",
@@ -747,6 +828,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_quick_count(cfg, args, active=args.preset)
         if args.command == "range-breakout":
             return _cmd_range_breakout(cfg, args)
+        if args.command == "ny-research":
+            return _cmd_ny_research(cfg, args)
+        if args.command == "ny-holdout":
+            return _cmd_ny_holdout(cfg, args)
         if args.command == "paper":
             return _cmd_paper(cfg, args)
         if args.command == "demo-live":
