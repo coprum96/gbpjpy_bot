@@ -241,13 +241,20 @@ def virtual_r_multiple(
     *,
     rr: float,
     sl_pips: float,
-    spread_pips: float,
     slippage_pips: float,
+    spread_pips: float = 0.0,
+    spread_already_in_price: bool = True,
 ) -> float:
-    """Paper R: -1 at SL, +RR at TP, minus configurable spread/slippage in R units."""
-    cost = 0.0
-    if sl_pips > _EPS:
-        cost = (max(0.0, spread_pips) + max(0.0, slippage_pips)) / sl_pips
+    """Paper R: -1 at SL, +RR at TP, minus slippage in R units.
+
+    Spread is counted once via bid/ask fill and short trigger shift in
+    :func:`virtual_m5_exit`. Pass ``spread_already_in_price=False`` only when
+    the fill/exit prices did not already embed the spread.
+    """
+    friction_pips = max(0.0, float(slippage_pips))
+    if not spread_already_in_price:
+        friction_pips += max(0.0, float(spread_pips))
+    cost = (friction_pips / sl_pips) if sl_pips > _EPS else 0.0
     if reason == "sl":
         return -1.0 - cost
     if reason == "tp":
@@ -995,11 +1002,11 @@ class DemoRunner:
         if rr <= _EPS:
             meta = self.state.ticket_meta.get(str(self.state.open_ticket)) or {}
             rr = float(meta.get("rr") or 0.0)
+        # Spread already in ask fill + short trigger shift; R friction is slippage only.
         r_mult = virtual_r_multiple(
             reason,
             rr=rr,
             sl_pips=sl_pips,
-            spread_pips=float(self.demo.dry_run_spread_pips),
             slippage_pips=float(self.demo.dry_run_slippage_pips),
         )
         # Book on wall-clock ``now`` so day roll / kill-switch stay on the current Israel day.

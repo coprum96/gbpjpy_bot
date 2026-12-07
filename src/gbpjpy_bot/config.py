@@ -516,9 +516,10 @@ class DemoRunCfg(_Section):
     holdout_trades: int = Field(default=200, ge=0)
     holdout_avg_r: float = 0.039
     holdout_win_rate_pct: float = 45.0
-    # Dry-run paper trading: friction applied to realized R (-1 at SL, +RR at TP).
+    # Dry-run paper: spread models short ask triggers / context; R friction uses slippage only
+    # (long fill is already ask; shorts shift SL/TP by spread in virtual_m5_exit).
     dry_run_spread_pips: float = Field(default=1.5, ge=0)
-    dry_run_slippage_pips: float = Field(default=0.0, ge=0)
+    dry_run_slippage_pips: float = Field(default=0.5, ge=0)
     # Dry-run / paper limits only (live DEMO orders keep risk_per_trade_pct / max_trades_per_day / max_daily_loss_r).
     dry_run_max_trades_per_day: int = Field(default=5, ge=1)
     dry_run_risk_per_trade_pct: float = Field(default=1.0, gt=0)

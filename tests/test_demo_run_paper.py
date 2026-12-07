@@ -78,27 +78,37 @@ def _m1_window(
     )
 
 
-def _open_virtual(runner: DemoRunner, *, entry_time: pd.Timestamp, rr: float = 1.5) -> None:
+def _open_virtual(
+    runner: DemoRunner,
+    *,
+    entry_time: pd.Timestamp,
+    rr: float = 1.5,
+    direction: str = "long",
+    entry: float = 190.25,
+    sl: float = 190.0,
+    tp: float = 190.625,
+    risk_usd: float = 250.0,
+) -> None:
     runner.state = DemoDayState(
         day="2024-02-06",
         trades=1,
         open_ticket=-1,
-        open_risk_usd=250.0,
-        open_entry=190.25,
-        open_sl=190.0,
-        open_tp=190.625,
-        open_direction="long",
+        open_risk_usd=risk_usd,
+        open_entry=entry,
+        open_sl=sl,
+        open_tp=tp,
+        open_direction=direction,
         open_lot=1.0,
         open_time=entry_time.isoformat(),
         open_rr=rr,
-        ticket_risk_usd={"-1": 250.0},
+        ticket_risk_usd={"-1": risk_usd},
         ticket_meta={
             "-1": {
-                "entry": 190.25,
-                "sl": 190.0,
-                "tp": 190.625,
+                "entry": entry,
+                "sl": sl,
+                "tp": tp,
                 "lot": 1.0,
-                "direction": "long",
+                "direction": direction,
                 "time": entry_time.isoformat(),
                 "rr": rr,
                 "virtual": True,
@@ -116,11 +126,25 @@ def test_virtual_m5_exit_sl_wins_same_candle() -> None:
     assert virtual_m5_exit("short", 190.5, 190.0, [190.2], [189.98], spread_price=0.02) == (190.0, "tp")
 
 
-def test_virtual_r_multiple_applies_friction() -> None:
-    assert virtual_r_multiple("sl", rr=1.5, sl_pips=25.0, spread_pips=0.0, slippage_pips=0.0) == pytest.approx(-1.0)
-    assert virtual_r_multiple("tp", rr=1.5, sl_pips=25.0, spread_pips=0.0, slippage_pips=0.0) == pytest.approx(1.5)
-    assert virtual_r_multiple("sl", rr=1.5, sl_pips=25.0, spread_pips=2.5, slippage_pips=0.0) == pytest.approx(-1.1)
-    assert virtual_r_multiple("tp", rr=1.5, sl_pips=25.0, spread_pips=2.5, slippage_pips=0.0) == pytest.approx(1.4)
+def test_virtual_r_multiple_applies_slippage_only_by_default() -> None:
+    assert virtual_r_multiple("sl", rr=1.5, sl_pips=25.0, slippage_pips=0.0) == pytest.approx(-1.0)
+    assert virtual_r_multiple("tp", rr=1.5, sl_pips=25.0, slippage_pips=0.0) == pytest.approx(1.5)
+    # Spread is ignored when already embedded in fill/trigger prices (default).
+    assert virtual_r_multiple(
+        "sl", rr=1.5, sl_pips=25.0, slippage_pips=0.0, spread_pips=2.5
+    ) == pytest.approx(-1.0)
+    assert virtual_r_multiple(
+        "tp", rr=1.5, sl_pips=25.0, slippage_pips=0.5, spread_pips=2.5
+    ) == pytest.approx(1.5 - 0.5 / 25.0)
+    # Opt-in only when fill/exit did not include spread.
+    assert virtual_r_multiple(
+        "sl",
+        rr=1.5,
+        sl_pips=25.0,
+        slippage_pips=0.0,
+        spread_pips=2.5,
+        spread_already_in_price=False,
+    ) == pytest.approx(-1.1)
 
 
 def test_paper_sl_hit_updates_state_and_telegram(base_cfg, tmp_path, _isolate_telegram) -> None:
@@ -287,3 +311,138 @@ def test_dry_run_open_counts_trade_and_blocks_second_entry(base_cfg, tmp_path, _
     runner._maybe_enter(signal_time + pd.Timedelta(minutes=5), pd.DataFrame(), 50_000.0, SymbolSpec(0.01, 0.01, 100.0, 6.5))
     assert runner.state.trades == 1
     assert "position already open" in runner.log.trades_csv.read_text(encoding="utf-8")
+
+
+def test_paper_short_same_candle_sl_wins_with_spread_shift(base_cfg, tmp_path) -> None:
+    """Short: same M5 touches SL and TP via ask=bid+spread; SL wins."""
+    payload = base_cfg.model_dump(mode="python")
+    payload.setdefault("demo_run", {})
+    payload["demo_run"]["dry_run_spread_pips"] = 2.0  # 0.02 price
+    payload["demo_run"]["dry_run_slippage_pips"] = 0.0
+    cfg = Config.model_validate(payload)
+    cfg._root = tmp_path
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    broker, _ = make_broker(cfg)
+    broker.connect()
+    runner = DemoRunner(cfg, broker, dry_run=True, preset_name="trend_m15_ema50")
+
+    entry = pd.Timestamp("2024-02-06 07:05", tz="UTC")
+    # Bid fill 190.25; SL 190.50; TP 190.00; RR 1.0
+    _open_virtual(
+        runner,
+        entry_time=entry,
+        direction="short",
+        entry=190.25,
+        sl=190.50,
+        tp=190.00,
+        rr=1.0,
+    )
+    # High 190.49 + 0.02 spread = 190.51 ≥ SL; low 189.98 + 0.02 = 190.00 ≤ TP → both; SL first.
+    m1 = _m1_window(
+        pd.Timestamp("2024-02-06 07:05", tz="UTC"),
+        minutes=5,
+        open_=190.25,
+        high=190.49,
+        low=189.98,
+        close=190.20,
+    )
+    runner._resolve_virtual_on_m5(pd.Timestamp("2024-02-06 07:10", tz="UTC"), m1, 50_000.0)
+    assert runner.state.open_ticket == 0
+    assert runner.state.realized_r == pytest.approx(-1.0)
+    assert runner.state.lifetime_wins == 0
+
+
+def test_paper_short_tp_exact_r_after_spread_not_double_counted(base_cfg, tmp_path) -> None:
+    payload = base_cfg.model_dump(mode="python")
+    payload.setdefault("demo_run", {})
+    payload["demo_run"]["dry_run_spread_pips"] = 2.0
+    payload["demo_run"]["dry_run_slippage_pips"] = 0.0
+    cfg = Config.model_validate(payload)
+    cfg._root = tmp_path
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    broker, _ = make_broker(cfg)
+    broker.connect()
+    runner = DemoRunner(cfg, broker, dry_run=True, preset_name="trend_m15_ema50")
+
+    entry = pd.Timestamp("2024-02-06 07:05", tz="UTC")
+    _open_virtual(
+        runner,
+        entry_time=entry,
+        direction="short",
+        entry=190.25,
+        sl=190.50,
+        tp=190.00,
+        rr=1.0,
+    )
+    # Ask low reaches TP only (low + 0.02 ≤ 190.00); high+spread stays below SL.
+    m1 = _m1_window(
+        pd.Timestamp("2024-02-06 07:05", tz="UTC"),
+        minutes=5,
+        open_=190.20,
+        high=190.30,
+        low=189.98,
+        close=190.05,
+    )
+    runner._resolve_virtual_on_m5(pd.Timestamp("2024-02-06 07:10", tz="UTC"), m1, 50_000.0)
+    assert runner.state.open_ticket == 0
+    # Exact +RR — spread used for trigger only, not subtracted again from R.
+    assert runner.state.realized_r == pytest.approx(1.0)
+
+
+def test_paper_day_roll_keeps_open_virtual_on_new_israel_day(base_cfg, tmp_path) -> None:
+    runner = _runner(base_cfg, tmp_path)
+    entry = pd.Timestamp("2024-02-06 10:00", tz="UTC")
+    _open_virtual(runner, entry_time=entry)
+    runner.state.trades = 2
+    runner.state.realized_r = -1.0
+    runner.state.ended_reason = "2 consecutive losses"
+    runner.state.traded_signal_keys = ["old-signal"]
+    runner.state.booked_close_tickets = [99]
+    # 22:00 UTC = midnight Israel (winter UTC+2).
+    midnight = pd.Timestamp("2024-02-06 22:00", tz="UTC")
+    runner._roll_day(midnight, 50_000.0)
+
+    assert runner.state.day == "2024-02-07"
+    assert runner.state.trades == 0
+    assert runner.state.realized_r == 0.0
+    assert runner.state.ended_reason == ""
+    assert runner.state.traded_signal_keys == []
+    assert runner.state.booked_close_tickets == [99]
+    # Virtual position survives the day boundary for later M5 / session booking.
+    assert runner.state.open_ticket == -1
+    assert runner.state.open_entry == pytest.approx(190.25)
+    assert runner.state.open_sl == pytest.approx(190.0)
+    assert runner.state.open_tp == pytest.approx(190.625)
+    assert runner.state.open_direction == "long"
+    assert runner.state.open_risk_usd == pytest.approx(250.0)
+
+
+def test_paper_long_sl_r_is_minus_one_minus_slippage_over_sl_only(base_cfg, tmp_path) -> None:
+    payload = base_cfg.model_dump(mode="python")
+    payload.setdefault("demo_run", {})
+    payload["demo_run"]["dry_run_spread_pips"] = 1.5  # must not affect R
+    payload["demo_run"]["dry_run_slippage_pips"] = 0.5
+    cfg = Config.model_validate(payload)
+    cfg._root = tmp_path
+    (tmp_path / "logs").mkdir(exist_ok=True)
+    broker, _ = make_broker(cfg)
+    broker.connect()
+    runner = DemoRunner(cfg, broker, dry_run=True, preset_name="trend_m15_ema50")
+
+    entry = pd.Timestamp("2024-02-06 07:05", tz="UTC")
+    # entry 190.25 → SL 190.00 = 25 pips
+    _open_virtual(runner, entry_time=entry, entry=190.25, sl=190.0, tp=190.625, rr=1.5)
+    m1 = _m1_window(
+        pd.Timestamp("2024-02-06 07:05", tz="UTC"),
+        minutes=5,
+        open_=190.25,
+        high=190.30,
+        low=189.95,
+        close=190.10,
+    )
+    runner._resolve_virtual_on_m5(pd.Timestamp("2024-02-06 07:10", tz="UTC"), m1, 50_000.0)
+    expected = -1.0 - (0.5 / 25.0)
+    assert runner.state.realized_r == pytest.approx(expected)
+    assert runner.state.realized_r == pytest.approx(
+        virtual_r_multiple("sl", rr=1.5, sl_pips=25.0, slippage_pips=0.5, spread_pips=1.5)
+    )

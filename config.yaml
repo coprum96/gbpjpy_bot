@@ -529,8 +529,8 @@ demo_run:
   holdout_trades: 200                 # printed by demo-report (reference only; not retuned)
   holdout_avg_r: 0.039
   holdout_win_rate_pct: 45.0
-  dry_run_spread_pips: 1.5            # paper-trading friction vs 1R (with dry_run_slippage_pips)
-  dry_run_slippage_pips: 0.0
+  dry_run_spread_pips: 1.5            # short ask-trigger shift only (not subtracted again from R)
+  dry_run_slippage_pips: 0.5          # sole R friction: ±slippage/sl_pips on SL/TP paper exits
   # Dry-run / paper only (live DEMO keeps risk_per_trade_pct / max_trades_per_day / max_daily_loss_r above).
   # Matches demo_lab risk posture; overridable via presets (demo_run.* keys).
   dry_run_max_trades_per_day: 5
